@@ -169,8 +169,8 @@ pub fn view(step: u8, window: &mut Window, cx: &mut Context<AppView>) -> AnyElem
             None => {
                 parts.push(div().size(px(96.)).rounded(radius::FULL).bg(t.surface3).flex().items_center().justify_center().child(icon("lock", 36., t.text)).into_any_element());
                 parts.push(title("Sign in to Instagram").into_any_element());
-                parts.push(body("The sign-in window is Instagram's own page. taqueria never sees your password.".into()).into_any_element());
-                parts.push(primary("ob-login", "Open Instagram sign-in").on_click(cx.listener(|_, _, _, cx| cx.global::<crate::classic::data::Data>().0.clone().log_in())).into_any_element());
+                parts.push(body("Sign in on Instagram in your browser. taqueria picks up the session from there and never sees your password.".into()).into_any_element());
+                parts.push(primary("ob-login", "Sign in with your browser").on_click(cx.listener(|_, _, _, cx| cx.global::<crate::classic::data::Data>().0.clone().log_in())).into_any_element());
                 parts.push(div().type_style(Type::Caption).text_color(t.text_tertiary).child("This moves on by itself once you're in.").into_any_element());
             }
         },

@@ -4793,6 +4793,7 @@ dependencies = [
  "pangocairo",
  "serde_json",
  "sha2 0.10.9",
+ "soup3",
  "ureq",
  "webkit2gtk",
  "zbus 5.19.0",

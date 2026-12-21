@@ -45,8 +45,8 @@ Title bars (`crates/app/src/chrome.rs`), close to tray (`main.rs`: `open_main_wi
 - **Calls** (`call.js` in WebKit WebRTC) are probably broken. Fixing them is out of scope for v1.
 - **Push-to-talk key picking**: `hotkey::capture()` always returns `None` because Wayland can't grab keys. The compositor binds replace it.
 - **Resource blocking**: Windows blocked images, fonts and CSS on the hidden pages. That isn't ported: webkit2gtk-rs has no `UserContentFilterStore` bindings. The pages use more memory as a result.
-- **Login**: Instagram may refuse the login, or serve a reduced web app, to WebKitGTK even with the Safari user agent.
-- Runtime needs `webkit2gtk-4.1`, `gst-plugins-good`, `gst-libav` and `noto-fonts-emoji`. All four are already installed on this PC.
+- **Login** happens in the default browser (`xdg-open`), not an embedded window: the embedded WebKit login page painted blank on Hyprland. `browser_login.rs` reads Instagram's cookies from the Firefox profile (installs.ini default first) and copies them into WebKit's store. Only Firefox-family profiles are read. Needs `sqlite3`.
+- Runtime needs `sqlite3`, `webkit2gtk-4.1`, `gst-plugins-good`, `gst-libav` and `noto-fonts-emoji`. All five are already installed on this PC.
 
 ## Testing rule
 

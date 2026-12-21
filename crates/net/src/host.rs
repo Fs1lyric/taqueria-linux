@@ -21,7 +21,7 @@ use webkit2gtk::{
     UserContentManagerExt, UserMediaPermissionRequest, UserScript, UserScriptInjectionTime, WebContext, WebContextExt, WebView, WebViewExt, WebsiteDataManager,
 };
 
-use crate::{CallEvent, Command, Event, Response, fetch_script};
+use crate::{CallEvent, Command, Event, Response, browser_login, fetch_script};
 
 pub const BRIDGE_JS: &str = include_str!("bridge.js");
 const REALTIME_JS: &str = include_str!("realtime.js");
@@ -571,14 +571,95 @@ fn navigate(h: &mut Host, url: &str) {
     h.webview.load_uri(url);
 }
 
+/// How long to wait for a sign-in in the browser before giving up.
+const BROWSER_LOGIN_WAIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn browser_session() -> Option<(String, Vec<browser_login::BrowserCookie>)> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    browser_login::find_session(&home, unix_now())
+}
+
+/// Sign in through the default browser: reuse its Instagram session if it has one, otherwise open
+/// the login page there and watch its cookies until a session shows up.
 fn show_login(h: &mut Host) {
+    if h.logging_in {
+        let _ = browser_login::open(LOGIN_URL);
+        return;
+    }
     h.logging_in = true;
-    h.ready = false;
-    h.window.resize(LOGIN_SIZE.0, LOGIN_SIZE.1);
-    h.window.show_all();
-    h.window.present();
-    navigate(h, LOGIN_URL);
+    if let Some((user, cookies)) = browser_session() {
+        import_session(h, user, cookies);
+        return;
+    }
+    if let Err(e) = browser_login::open(LOGIN_URL) {
+        h.logging_in = false;
+        (h.on_event)(Event::Failed(e));
+        return;
+    }
     (h.on_event)(Event::LoginShown);
+    let started = std::time::Instant::now();
+    glib::timeout_add_local(std::time::Duration::from_secs(2), move || {
+        let mut keep = false;
+        with_host(|h| {
+            if !h.logging_in {
+                return;
+            }
+            if let Some((user, cookies)) = browser_session() {
+                import_session(h, user, cookies);
+            } else if started.elapsed() > BROWSER_LOGIN_WAIT {
+                h.logging_in = false;
+                (h.on_event)(Event::LoginClosed);
+            } else {
+                keep = true;
+            }
+        });
+        if keep { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+    });
+}
+
+/// Copy the browser's Instagram cookies into WebKit's store, then carry on as signed in.
+fn import_session(h: &mut Host, user: String, cookies: Vec<browser_login::BrowserCookie>) {
+    let Some(manager) = h.context.cookie_manager() else {
+        h.logging_in = false;
+        (h.on_event)(Event::Failed("WebKit has no cookie store".into()));
+        return;
+    };
+    let left = std::rc::Rc::new(std::cell::Cell::new(cookies.len()));
+    let finish = move || {
+        with_host(|h| {
+            if !h.logging_in {
+                return;
+            }
+            h.logging_in = false;
+            navigate_idle_on(h);
+            (h.on_event)(Event::LoggedIn { user_id: user.clone() });
+        })
+    };
+    let finish = std::rc::Rc::new(finish);
+    for c in cookies {
+        let mut cookie = soup::Cookie::new(&c.name, &c.value, &c.host, &c.path, -1);
+        if let Ok(t) = glib::DateTime::from_unix_utc(c.expiry) {
+            cookie.set_expires(&t);
+        }
+        cookie.set_secure(c.secure);
+        cookie.set_http_only(c.http_only);
+        cookie.set_same_site_policy(match c.same_site {
+            0 => soup::SameSitePolicy::None,
+            2 => soup::SameSitePolicy::Strict,
+            _ => soup::SameSitePolicy::Lax,
+        });
+        let (left, finish) = (left.clone(), finish.clone());
+        manager.add_cookie(&mut cookie, None::<&gio::Cancellable>, move |_| {
+            left.set(left.get() - 1);
+            if left.get() == 0 {
+                finish();
+            }
+        });
+    }
 }
 
 #[cfg(test)]

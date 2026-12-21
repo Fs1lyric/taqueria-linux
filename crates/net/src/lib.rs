@@ -19,6 +19,7 @@ pub mod emoji;
 pub mod health;
 pub mod hotkey;
 pub mod media;
+mod browser_login;
 mod host;
 pub mod session;
 pub mod taskbar;
