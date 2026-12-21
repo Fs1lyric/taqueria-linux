@@ -7,6 +7,7 @@ use gpui_kit::{
     Styled, Transformation, Window, WindowControlArea, actions, div, prelude::FluentBuilder, size,
 };
 use motion::{Animated, Spring};
+use crate::chrome::Control as _;
 use ui::{IconButton, Pressable, Theme, Type, TypeExt, icon, radius, theme};
 
 use crate::classic::{
@@ -1819,12 +1820,10 @@ impl AppView {
     fn title_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme(cx).clone();
         let maximized = window.is_maximized();
-        // Windows' own caption glyphs; MDL2 Assets ships on both Windows 10 and 11.
-        let glyph_font = "Segoe MDL2 Assets";
         let caption = |id: &'static str, glyph: &'static str, label: &'static str, area: WindowControlArea, close: bool| {
             let hover = if close { gpui_kit::rgb(0xc42b1c).into() } else { t.overlay_hover };
             let press = if close { gpui_kit::Hsla::from(gpui_kit::rgb(0xc42b1c)).opacity(0.85) } else { t.overlay_press };
-            let mark = |color: gpui_kit::Hsla| div().font_family(glyph_font).text_size(px(10.)).text_color(color).child(glyph);
+            let mark = |color: gpui_kit::Hsla| ui::ink::glyph(glyph, 12.).text_color(color);
             div()
                 .id(id)
                 .role(gpui_kit::Role::Button)
@@ -1838,9 +1837,9 @@ impl AppView {
                 .justify_center()
                 .hover(move |s| s.bg(hover))
                 .active(move |s| s.bg(press))
-                .window_control_area(area)
+                .control(area)
                 .child(div().group_hover(id, move |s| if close { s.opacity(0.) } else { s }).child(mark(t.text)))
-                // The glyph's colour is fixed, so the close X gets a white twin that fades in on the red.
+                // The icon's colour is fixed, so the close X gets a white twin that fades in on the red.
                 .when(close, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().opacity(0.).group_hover(id, |s| s.opacity(1.)).child(mark(gpui_kit::white()))))
         };
         div()
@@ -1860,7 +1859,7 @@ impl AppView {
                     // Left edge of the nav icons: 12 px nav padding + 12 px item padding.
                     .pl(px(24.))
                     .pr(px(8.))
-                    .window_control_area(WindowControlArea::Drag)
+                    .control(WindowControlArea::Drag)
                     .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(net::APP_NAME)),
             )
             // Back / forward through screens (also mouse 4 / 5); outside the drag area so they click.
@@ -1882,7 +1881,7 @@ impl AppView {
                     .h_full()
                     .flex()
                     .items_center()
-                    .window_control_area(WindowControlArea::Drag)
+                    .control(WindowControlArea::Drag)
                     .when(self.slow_motion, |d| {
                         d.child(div().ml_3().type_style(Type::Caption).text_color(t.warning).child("0.2× motion"))
                     }),
@@ -1907,9 +1906,9 @@ impl AppView {
                         })),
                 )
             })
-            .child(caption("min", "\u{E921}", "Minimize", WindowControlArea::Min, false))
-            .child(caption("max", if maximized { "\u{E923}" } else { "\u{E922}" }, if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
-            .child(caption("close", "\u{E8BB}", "Close", WindowControlArea::Close, true))
+            .child(caption("min", crate::chrome::caption_icon(WindowControlArea::Min, maximized), "Minimize", WindowControlArea::Min, false))
+            .child(caption("max", crate::chrome::caption_icon(WindowControlArea::Max, maximized), if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
+            .child(caption("close", crate::chrome::caption_icon(WindowControlArea::Close, maximized), "Close", WindowControlArea::Close, true))
     }
 
     /// Instagram's nav: items stacked from the top, More pinned to the bottom. Wide with labels from

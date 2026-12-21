@@ -28,6 +28,7 @@ use ui::{
 };
 
 use crate::settings::Interface;
+use crate::chrome::{Control as _, caption_icon};
 use ui::ink::theme::Mode;
 
 actions!(ink, [TogglePalette, Dismiss, ToggleMode, GoHome, GoExplore, GoReels, GoMessages, ToggleNotifications]);
@@ -767,8 +768,8 @@ impl Shell {
         });
         let caption = |id: &'static str, mark: &'static str, label: &'static str, area: WindowControlArea, close: bool| {
             let (hover, press) = if close { (i.close, i.close.opacity(0.8)) } else { (i.hover, i.wash3) };
-            // Windows' own caption glyphs (MDL2 Assets ships on 10 and 11); hover is instant.
-            let glyph = |c| div().font_family("Segoe MDL2 Assets").text_size(px(10.)).text_color(c).child(mark);
+            // Hover is instant, like Windows' caption buttons.
+            let glyph = |c| glyph(mark, 12.).text_color(c);
             div()
                 .id(id)
                 .group(id)
@@ -782,7 +783,7 @@ impl Shell {
                 .aria_label(label)
                 .hover(move |s| s.bg(hover))
                 .active(move |s| s.bg(press))
-                .window_control_area(area)
+                .control(area)
                 .child(div().group_hover(id, move |s| if close { s.opacity(0.) } else { s }).child(glyph(i.text2)))
                 .when(close, |d| d.child(div().absolute().inset_0().flex().items_center().justify_center().opacity(0.).group_hover(id, |s| s.opacity(1.)).child(glyph(i.white))))
         };
@@ -821,10 +822,10 @@ impl Shell {
                     }
                 })))
             })))
-            .child(div().id("drag-l").h_full().pl(px(8.)).pr(px(8.)).flex().items_center().window_control_area(WindowControlArea::Drag).child(div().font_family(ui::ink::FONT).text_size(px(12.)).line_height(px(16.)).font_weight(gpui_kit::FontWeight::MEDIUM).text_color(i.text2).child(net::APP_NAME)))
-            .child(div().id("drag-m").flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(div().id("drag-l").h_full().pl(px(8.)).pr(px(8.)).flex().items_center().control(WindowControlArea::Drag).child(div().font_family(ui::ink::FONT).text_size(px(12.)).line_height(px(16.)).font_weight(gpui_kit::FontWeight::MEDIUM).text_color(i.text2).child(net::APP_NAME)))
+            .child(div().id("drag-m").flex_1().h_full().control(WindowControlArea::Drag))
             .child(search)
-            .child(div().id("drag-r").flex_1().h_full().window_control_area(WindowControlArea::Drag))
+            .child(div().id("drag-r").flex_1().h_full().control(WindowControlArea::Drag))
             .when(slow, |d| d.child(div().mr(px(8.)).ink(T::Sm).text_color(i.warning).child("0.2× motion")))
             .when_some(update, |d, v| {
                 d.child(div().mr(px(8.)).child(Button::new("update-pill", format!("Update to {v}")).primary().size(28.).on_surface(i.window).on_click(cx.listener(|this, _, _, cx| {
@@ -833,9 +834,9 @@ impl Shell {
                     }
                 }))))
             })
-            .child(caption("min", "\u{E921}", "Minimize", WindowControlArea::Min, false))
-            .child(caption("max", if maximized { "\u{E923}" } else { "\u{E922}" }, if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
-            .child(caption("close", "\u{E8BB}", "Close", WindowControlArea::Close, true))
+            .child(caption("min", caption_icon(WindowControlArea::Min, maximized), "Minimize", WindowControlArea::Min, false))
+            .child(caption("max", caption_icon(WindowControlArea::Max, maximized), if maximized { "Restore" } else { "Maximize" }, WindowControlArea::Max, false))
+            .child(caption("close", caption_icon(WindowControlArea::Close, maximized), "Close", WindowControlArea::Close, true))
     }
 
     fn body(&self, _cx: &mut Context<Self>) -> gpui_kit::AnyElement {
