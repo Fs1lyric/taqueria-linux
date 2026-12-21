@@ -51,3 +51,15 @@ Title bars (`crates/app/src/chrome.rs`), close to tray (`main.rs`: `open_main_wi
 ## Testing rule
 
 Builds and tests run in CI, or headless on this PC. Never launch the GUI on the live screen.
+
+## Next (asked for 2026-12-21)
+
+1. **Songs on notes.** Posting is text only (`api.rs` `create_note`: `note_style=0&text=`). Music notes
+   already play (tray and popup). Needed: find what instagram.com sends when you add music to a note
+   (music search + the create call's music fields), then a song picker in the note composer.
+2. **Mutual followers on profiles.** Never built. The profile query returns only
+   `data.user.mutual_followers_count` (checked with `examples/mutuals_probe.rs`); names and avatars for
+   "Followed by a, b + N more" need the query Instagram's profile header uses. Show the count first.
+3. Group chat pictures were reported blank; check after the post-login reload fix.
+
+Speed tools: `examples/timing_probe.rs` (set TOKENS_PATH to test the saved home page), `notes_probe.rs`.
