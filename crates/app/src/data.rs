@@ -30,6 +30,10 @@ pub trait DataSource: Send + Sync + 'static {
         (Vec::new(), None)
     }
     fn feed(&self) -> Vec<Post>;
+    /// The first feed page as saved at the last launch.
+    fn cached_feed(&self) -> Vec<Post> {
+        Vec::new()
+    }
     /// The first inbox page as saved at the last launch.
     fn cached_threads(&self) -> Vec<Thread> {
         Vec::new()
@@ -85,6 +89,10 @@ pub trait DataSource: Send + Sync + 'static {
     }
     /// Everyone else's notes above the inbox: (user, note, music preview url).
     fn notes_tray(&self) -> Vec<(u64, String, Option<String>)> {
+        Vec::new()
+    }
+    /// The notes tray as saved at the last launch.
+    fn cached_notes_tray(&self) -> Vec<(u64, String, Option<String>)> {
         Vec::new()
     }
     /// Replies under one comment ("View replies (n)").

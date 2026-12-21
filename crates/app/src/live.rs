@@ -436,6 +436,9 @@ impl InstagramDataSource {
 
     fn feed_page(&self, cursor: Option<&str>) -> Result<Vec<Post>, String> {
         let raw = self.client.feed_raw(cursor)?;
+        if cursor.is_none() {
+            save_cache("feed", &raw);
+        }
         let page = api::parse_feed(&raw);
         self.reg.lock().unwrap().feed_cursor = page.next_cursor.clone();
         let posts: Vec<Post> = page.items.iter().filter_map(|p| self.post(p)).collect();
@@ -683,6 +686,17 @@ impl DataSource for InstagramDataSource {
         })
     }
 
+    fn cached_feed(&self) -> Vec<Post> {
+        let Some(raw) = load_cache("feed") else { return Vec::new() };
+        calm(api::parse_feed(&raw).items.iter().filter_map(|p| self.post(p)).collect())
+    }
+
+    fn cached_notes_tray(&self) -> Vec<(u64, String, Option<String>)> {
+        let Some(raw) = load_cache("notes") else { return Vec::new() };
+        let mut reg = self.reg.lock().unwrap();
+        api::parse_notes_tray(&raw).iter().map(|(u, text, audio)| (reg.user_ref(u), text.clone(), audio.clone())).collect()
+    }
+
     fn cached_threads(&self) -> Vec<Thread> {
         load_cache("inbox").map(|v| self.threads_from_raw(&v, false).0).unwrap_or_default()
     }
@@ -817,10 +831,16 @@ impl DataSource for InstagramDataSource {
 
     fn notes_tray(&self) -> Vec<(u64, String, Option<String>)> {
         self.me();
-        let rows = self.client.notes_tray().unwrap_or_else(|e| {
-            eprintln!("[live] notes tray: {e}");
-            Vec::new()
-        });
+        let rows = match self.client.call(api::INBOX_TRAY, &serde_json::json!({})) {
+            Ok(raw) => {
+                save_cache("notes", &raw);
+                api::parse_notes_tray(&raw)
+            }
+            Err(e) => {
+                eprintln!("[live] notes tray: {e}");
+                Vec::new()
+            }
+        };
         let mut reg = self.reg.lock().unwrap();
         // Yours (user 0) included: Messages takes its song from here and shows the rest.
         rows.iter().map(|(u, text, audio)| (reg.user_ref(u), text.clone(), audio.clone())).collect()

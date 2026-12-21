@@ -693,18 +693,23 @@ impl MessagesView {
                 let data = data.clone();
                 async move { (data.threads_page(), data.my_note(), data.notes_tray()) }
             });
-            // Last launch's inbox from disk, until the real one lands.
-            let cached = cx.background_spawn(async move { data.cached_threads() }).await;
-            if !cached.is_empty() {
+            // Last launch's inbox and notes from disk, until the real ones land.
+            let (cached, cached_tray) = cx.background_spawn(async move { (data.cached_threads(), data.cached_notes_tray()) }).await;
+            if !cached.is_empty() || !cached_tray.is_empty() {
                 this.update(cx, |v, cx| {
                     if v.threads.is_some() {
                         return;
                     }
                     crate::classic::data::refresh_users(cx);
-                    let mut threads = cached;
-                    pin_sort(&mut threads);
-                    v.inbox.reset(threads.len());
-                    v.threads = Some(threads);
+                    v.my_note_audio = cached_tray.iter().find(|(u, ..)| *u == 0).and_then(|(.., a)| a.clone());
+                    v.tray = cached_tray.into_iter().filter(|(u, ..)| *u != 0).collect();
+                    // No saved inbox: keep the loading state rather than an empty one.
+                    if !cached.is_empty() {
+                        let mut threads = cached;
+                        pin_sort(&mut threads);
+                        v.inbox.reset(threads.len());
+                        v.threads = Some(threads);
+                    }
                     cx.notify();
                 })
                 .ok();

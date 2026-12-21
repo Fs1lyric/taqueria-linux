@@ -196,7 +196,27 @@ impl FeedView {
                 let data = data.clone();
                 async move { data.stories() }
             });
-            let suggested = cx.background_spawn(async move { data.suggested(5) });
+            let suggested = cx.background_spawn({
+                let data = data.clone();
+                async move { data.suggested(5) }
+            });
+            // Last launch's first page from disk, until the real one lands.
+            let cached = cx.background_spawn(async move { data.cached_feed() }).await;
+            if !cached.is_empty() {
+                this.update(cx, |v, cx| {
+                    if v.loaded {
+                        return;
+                    }
+                    crate::classic::data::refresh_users(cx);
+                    v.list.reset(cached.len() + 2);
+                    v.measured.set(0);
+                    v.posts = cached;
+                    v.loaded = true;
+                    v.appear.animate_to(1.0);
+                    cx.notify();
+                })
+                .ok();
+            }
             let posts = posts.await;
             this.update(cx, |v, cx| {
                 crate::classic::data::refresh_users(cx);
