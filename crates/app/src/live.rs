@@ -1287,10 +1287,16 @@ fn load_cache(what: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(cache_path(&crate::settings::account(), what)?).ok()?).ok()
 }
 
+/// Where an account's home page (its session tokens) is kept between launches.
+pub fn tokens_path(account: &str) -> std::path::PathBuf {
+    crate::settings::cache_dir().join(format!("{account}-home.html"))
+}
+
 /// Forget an account's cached feed and inbox (logging out).
 pub fn drop_cache(account: &str) {
+    net::session::forget_saved(&tokens_path(account));
     // "feed": older versions cached it too.
-    for what in ["feed", "inbox"] {
+    for what in ["feed", "inbox", "notes"] {
         if let Some(p) = cache_path(account, what) {
             let _ = std::fs::remove_file(p);
         }

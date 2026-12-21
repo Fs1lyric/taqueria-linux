@@ -409,11 +409,18 @@ pub struct Client {
     doc_ids: std::sync::Arc<crate::docids::DocIds>,
     /// Queries Instagram answered "Rate limit exceeded": not sent again until then, and the next wait.
     cooldown: Mutex<std::collections::HashMap<&'static str, (std::time::Instant, std::time::Duration)>>,
+    /// Where the home page is saved between launches (see [`Client::save_tokens_at`]).
+    saved_page: Mutex<Option<std::path::PathBuf>>,
 }
 
 impl Client {
     pub fn new(net: Net) -> Self {
-        Client { net, tokens: Mutex::new(None), refreshing: Mutex::new(()), doc_ids: Default::default(), cooldown: Default::default() }
+        Client { net, tokens: Mutex::new(None), refreshing: Mutex::new(()), doc_ids: Default::default(), cooldown: Default::default(), saved_page: Mutex::new(None) }
+    }
+
+    /// Keep the home page the tokens come from at `path`, and start from it on the next launch.
+    pub fn save_tokens_at(&self, path: std::path::PathBuf) {
+        *self.saved_page.lock().unwrap() = Some(path);
     }
 
     pub fn net(&self) -> &Net {
@@ -431,18 +438,33 @@ impl Client {
         if let Some(t) = fresh() {
             return Ok(t);
         }
+        // First call this launch: the page saved last time, if it is recent. Auth failures refetch.
+        let first = self.tokens.lock().unwrap().is_none();
+        let path = self.saved_page.lock().unwrap().clone();
+        if let Some(t) = path.filter(|_| first).and_then(|p| crate::session::load_saved(&p)) {
+            *self.tokens.lock().unwrap() = Some(t.clone());
+            self.doc_ids.ensure(&t.revision(), t.page());
+            return Ok(t);
+        }
         self.refresh_tokens()
     }
 
     fn refresh_tokens(&self) -> Result<Tokens, String> {
         let r = recv(self.net.request(Method::Get, "/", None, &[("accept", "text/html")]))?;
+        let saved = self.saved_page.lock().unwrap().clone();
         let t = Tokens::parse(&r.body).ok_or_else(|| {
             if (200..300).contains(&r.status) {
                 crate::health::signed_out();
+                if let Some(p) = &saved {
+                    crate::session::forget_saved(p);
+                }
             }
             format!("home page had no session tokens (HTTP {}); signed out?", r.status)
         })?;
         *self.tokens.lock().unwrap() = Some(t.clone());
+        if let Some(p) = &saved {
+            crate::session::save_page(p, &r.body);
+        }
         // Instagram's deploys rotate doc ids; refresh them (cached per build) in the background.
         self.doc_ids.ensure(&t.revision(), t.page());
         Ok(t)

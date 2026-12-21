@@ -41,6 +41,36 @@ impl std::fmt::Debug for Tokens {
     }
 }
 
+/// Save the home page the tokens came from, so the next launch can skip fetching it (~4 s).
+/// Owner-only: it holds the session's form tokens.
+pub fn save_page(path: &std::path::Path, html: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("tmp");
+    let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).and_then(|mut f| std::io::Write::write_all(&mut f, html.as_bytes()));
+    if written.is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Tokens from a saved home page, if it is younger than [`REFRESH_AFTER`]; they age from the file's time.
+pub fn load_saved(path: &std::path::Path) -> Option<Tokens> {
+    let age = std::fs::metadata(path).ok()?.modified().ok()?.elapsed().unwrap_or_default();
+    if age >= REFRESH_AFTER {
+        return None;
+    }
+    let mut t = Tokens::parse(&std::fs::read_to_string(path).ok()?)?;
+    t.fetched = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+    Some(t)
+}
+
+/// Drop a saved page (signed out).
+pub fn forget_saved(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+}
+
 impl Tokens {
     pub fn parse(html: &str) -> Option<Tokens> {
         // `PolarisViewer`'s `data`; Instagram sometimes puts other keys before it (Dec 2026).
@@ -188,6 +218,24 @@ mod tests {
         assert!(t.gate("784") && !t.gate("17816") && !t.gate("10037"));
         assert!(t.knob("14") && !t.knob("6481"));
         assert_eq!(Tokens::parse(&format!("{PAGE}{{\"client_revision\":1056685290,")).unwrap().revision(), "1056685290");
+    }
+
+    #[test]
+    fn saved_page_round_trips_and_ages() {
+        let dir = std::env::temp_dir().join(format!("taqueria-page-{}", std::process::id()));
+        let path = dir.join("home.html");
+        assert!(load_saved(&path).is_none(), "nothing saved yet");
+        save_page(&path, PAGE);
+        let t = load_saved(&path).expect("saved page parses");
+        assert_eq!(t.username.as_deref(), Some("me_1"));
+        assert!(!t.stale());
+        // An old file comes back stale, so the next call refetches.
+        let old = std::time::SystemTime::now() - REFRESH_AFTER - Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(old).unwrap();
+        assert!(load_saved(&path).is_none(), "too old to use");
+        forget_saved(&path);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -206,7 +206,10 @@ fn start_live() -> live::InstagramDataSource {
     if WANTS_LOGIN.load(Ordering::SeqCst) {
         net.show_login();
     }
-    live::InstagramDataSource::new(Arc::new(net::api::Client::new(net)))
+    let client = net::api::Client::new(net);
+    // The home page's session tokens from last launch: skips a ~4 s fetch before anything loads.
+    client.save_tokens_at(live::tokens_path(&settings::account()));
+    live::InstagramDataSource::new(Arc::new(client))
 }
 
 /// Remember the window's place for the next launch (its restored size when maximized).
