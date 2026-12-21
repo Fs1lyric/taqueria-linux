@@ -1,6 +1,6 @@
-//! Self-update from taqueria's public GitHub releases: find a newer `taqueria-setup.exe`, download
-//! it, check it against the SHA-256 GitHub publishes for it, and run it (the installer replaces the
-//! app in place, keeps your data and starts the new version).
+//! Self-update. Upstream taqueria updates itself from its Windows installer releases; the Linux
+//! port is updated by its install script instead, so `check` never finds anything. The release
+//! parsing stays (tested) in case Linux builds get published releases later.
 
 use std::path::PathBuf;
 
@@ -48,6 +48,9 @@ pub fn newer(remote: &str, local: &str) -> bool {
 
 /// A release newer than this build, if there is one. Blocking; call from a worker.
 pub fn check() -> Result<Option<Release>, String> {
+    if cfg!(target_os = "linux") {
+        return Ok(None);
+    }
     let body = crate::cdn::get_github(LATEST, 1024 * 1024)?;
     let v: Value = serde_json::from_slice(&body).map_err(|e| e.to_string())?;
     Ok(parse_latest(&v).filter(|r| newer(&r.version, env!("CARGO_PKG_VERSION"))))
@@ -61,7 +64,7 @@ pub fn download(r: &Release) -> Result<PathBuf, String> {
     if got != r.sha256 {
         return Err("download didn't match its published checksum".into());
     }
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("no LOCALAPPDATA")?).join("Lumen").join("updates");
+    let dir = crate::data_dir().join("updates");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     // Older downloads are done with.
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
