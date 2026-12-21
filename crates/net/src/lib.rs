@@ -1,9 +1,9 @@
-//! Lumen's network layer. A hidden WebView2 page sits on `https://www.instagram.com/robots.txt`
+//! Lumen's network layer. A hidden WebKitGTK page sits on `https://www.instagram.com/robots.txt`
 //! (a few bytes, Instagram's own origin) and runs same-origin `fetch()` calls with the user's own
-//! session cookies. Instagram's web app is never loaded, which keeps WebView2 slim. Login happens
-//! once, on Instagram's real login page, in a window WebView2 shows only when there is no session.
+//! session cookies. Instagram's web app is never loaded, which keeps WebKit slim. Login happens
+//! once, on Instagram's real login page, in a window shown only when there is no session.
 //!
-//! Everything WebView2 touches lives on one STA thread (`host`); this module is the thread-safe
+//! Everything GTK and WebKit touch lives on one thread (`host`); this module is the thread-safe
 //! handle the app talks to.
 
 /// The name people see: window title, tray, notifications. Internal names stay Lumen.
@@ -287,19 +287,14 @@ fn data_dir_from(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsStrin
     base.join("taqueria")
 }
 
-/// Seconds to add to UTC for local wall-clock time (Windows time zone, DST included).
+/// Seconds to add to UTC for local wall-clock time (the system time zone, DST included).
 pub fn local_utc_offset() -> i64 {
-    use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-    let mut tz = TIME_ZONE_INFORMATION::default();
-    // 2 = TIME_ZONE_ID_DAYLIGHT; 0/1 = no DST / standard time; 0xFFFFFFFF = failure.
-    let id = unsafe { GetTimeZoneInformation(&mut tz) };
-    let bias = match id {
-        2 => tz.Bias + tz.DaylightBias,
-        0 | 1 => tz.Bias + tz.StandardBias,
-        _ => 0,
-    };
-    // Windows bias is UTC − local, in minutes.
-    -(bias as i64) * 60
+    // SAFETY: `time(NULL)` has no preconditions; localtime_r writes only into `tm`.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() { 0 } else { tm.tm_gmtoff as i64 }
+    }
 }
 
 /// Standard base64 (multipart uploads go to the page as text).
@@ -336,6 +331,11 @@ pub(crate) fn fetch_script(id: u64, method: Method, path: &str, body: Option<&st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utc_offset_is_within_a_day() {
+        assert!(local_utc_offset().abs() <= 14 * 3600);
+    }
 
     #[test]
     fn data_dir_follows_xdg() {
