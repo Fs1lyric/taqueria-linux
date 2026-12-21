@@ -1,38 +1,34 @@
-//! The memory budget: taqueria plus every WebView2 process it
-//! started, counted the way Task Manager's "Memory" column does (private working set).
+//! The memory budget: taqueria plus every WebKit process it started (web and network
+//! processes), counted as private resident memory (`RssAnon` in `/proc/<pid>/status`), the
+//! closest Linux match to Task Manager's "Memory" column.
 
-use windows::Win32::{
-    Foundation::CloseHandle,
-    System::{
-        Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS},
-        ProcessStatus::{K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2},
-        Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA},
-    },
-};
-
-/// Private working set of this process and all its descendants, in bytes.
+/// Private resident memory of this process and all its descendants, in bytes.
 pub fn total() -> u64 {
-    ours().into_iter().map(private_ws).sum()
+    ours().into_iter().map(private_rss).sum()
 }
 
-/// This process and every process under it (WebView2's browser, renderers, GPU, …).
+/// This process and every process under it (WebKit's web and network processes, …).
 pub(crate) fn ours() -> Vec<u32> {
-    let me = unsafe { GetCurrentProcessId() };
-    let mut parents: Vec<(u32, u32)> = Vec::new();
-    unsafe {
-        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return vec![me] };
-        let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        if Process32FirstW(snap, &mut e).is_ok() {
-            loop {
-                parents.push((e.th32ProcessID, e.th32ParentProcessID));
-                if Process32NextW(snap, &mut e).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snap);
-    }
+    let me = std::process::id();
+    let parents: Vec<(u32, u32)> = std::fs::read_dir("/proc")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read_to_string(e.path().join("stat")).ok()?;
+            Some((pid, parent_from_stat(&stat)?))
+        })
+        .collect();
     tree(me, &parents)
+}
+
+/// The parent pid in a `/proc/<pid>/stat` line. The command name sits in parentheses and may
+/// itself hold spaces or ')', so parse from the last ')'.
+fn parent_from_stat(stat: &str) -> Option<u32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    // Fields after the name: state, ppid, …
+    rest.split_whitespace().nth(1)?.parse().ok()
 }
 
 /// `root` and everything below it in a (pid, parent) list.
@@ -48,43 +44,60 @@ fn tree(root: u32, parents: &[(u32, u32)]) -> Vec<u32> {
     ids
 }
 
-fn private_ws(pid: u32) -> u64 {
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return 0 };
-        let mut c = PROCESS_MEMORY_COUNTERS_EX2::default();
-        let ok = K32GetProcessMemoryInfo(h, &mut c as *mut _ as *mut PROCESS_MEMORY_COUNTERS, std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32).as_bool();
-        let _ = CloseHandle(h);
-        if ok { c.PrivateWorkingSetSize as u64 } else { 0 }
-    }
+fn private_rss(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/status")).ok().and_then(|s| rss_anon_from_status(&s)).unwrap_or(0)
 }
 
-/// Hand this process's untouched pages back to Windows (they fault back in if used again), so a
-/// game gets the RAM. Pair with dropping caches first, or it only defers the cost.
+/// `RssAnon:   12345 kB` → bytes.
+fn rss_anon_from_status(status: &str) -> Option<u64> {
+    let line = status.lines().find(|l| l.starts_with("RssAnon:"))?;
+    let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// Hand freed heap pages back to the kernel, so a game gets the RAM. Pair with dropping caches
+/// first, or there is little to give back.
 pub fn trim_self() {
+    // SAFETY: malloc_trim only walks glibc's own heap; 0 = keep no extra padding.
     unsafe {
-        let _ = K32EmptyWorkingSet(GetCurrentProcess());
+        libc::malloc_trim(0);
     }
 }
 
-/// `trim_self` for WebView2's processes too: Instagram's hidden pages keep most of their boot-time
-/// heap resident, though the socket only touches a sliver of it afterwards.
+/// `trim_self`. WebKit's own processes manage their memory themselves (they get memory-pressure
+/// signals from the kernel), and Linux has no way to empty another process's working set.
 pub fn trim_all() {
     trim_self();
-    let me = unsafe { GetCurrentProcessId() };
-    for pid in ours().into_iter().filter(|&p| p != me) {
-        unsafe {
-            if let Ok(h) = OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                let _ = K32EmptyWorkingSet(h);
-                let _ = CloseHandle(h);
-            }
-        }
-    }
 }
 
-#[test]
-fn tree_follows_children() {
-    let p = [(1, 0), (2, 1), (3, 2), (4, 9), (5, 1)];
-    let mut t = tree(1, &p);
-    t.sort();
-    assert_eq!(t, [1, 2, 3, 5]);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_follows_children() {
+        let p = [(1, 0), (2, 1), (3, 2), (4, 9), (5, 1)];
+        let mut t = tree(1, &p);
+        t.sort();
+        assert_eq!(t, [1, 2, 3, 5]);
+    }
+
+    #[test]
+    fn parent_survives_odd_process_names() {
+        assert_eq!(parent_from_stat("42 (taqueria) S 7 42 42 0 -1"), Some(7));
+        assert_eq!(parent_from_stat("43 (Web Content) (x)) R 42 1 1"), Some(42));
+        assert_eq!(parent_from_stat("garbage"), None);
+    }
+
+    #[test]
+    fn reads_rss_anon() {
+        assert_eq!(rss_anon_from_status("Name:\tx\nRssAnon:\t    2048 kB\nRssFile: 9 kB\n"), Some(2 * 1024 * 1024));
+        assert_eq!(rss_anon_from_status("Name:\tx\n"), None);
+    }
+
+    #[test]
+    fn counts_this_process() {
+        assert!(ours().contains(&std::process::id()));
+        assert!(total() > 0);
+    }
 }
