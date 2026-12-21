@@ -1,37 +1,40 @@
 //! Media helpers for sending: a still frame from a video (GIF/sticker previews) and voice-note
-//! recording (Windows audio capture → WAV → waveform + M4A for upload). All calls block; run
-//! them off the UI thread.
+//! recording (microphone → WAV → waveform + M4A for upload), both through GStreamer. All calls
+//! block; run them off the UI thread.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use windows::{
-    Foundation::TimeSpan,
-    Graphics::Imaging::{BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, BitmapTransform, ColorManagementMode, ExifOrientationMode},
-    Media::{
-        Capture::{MediaCapture, MediaCaptureInitializationSettings, StreamingCaptureMode},
-        Editing::{MediaClip, MediaComposition, VideoFramePrecision},
-        MediaProperties::{AudioEncodingQuality, MediaEncodingProfile},
-        Transcoding::MediaTranscoder,
-    },
-    Storage::{CreationCollisionOption, StorageFile, StorageFolder},
-};
-use windows_core::HSTRING;
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app as gst_app;
 
 use crate::media::Frame;
 
 fn temp_dir() -> PathBuf {
-    let d = std::env::temp_dir().join("Lumen");
+    let d = std::env::temp_dir().join("taqueria");
     let _ = std::fs::create_dir_all(&d);
     d
 }
 
-fn e(err: windows_core::Error) -> String {
-    err.message().to_string()
+/// Run `pipeline` until end of stream or error (or `limit`), then tear it down.
+fn run_to_end(pipeline: &gst::Element, limit: Duration) -> Result<(), String> {
+    pipeline.set_state(gst::State::Playing).map_err(|e| format!("start: {e}"))?;
+    let bus = pipeline.bus().ok_or("no bus")?;
+    let result = match bus.timed_pop_filtered(gst::ClockTime::from_mseconds(limit.as_millis() as u64), &[gst::MessageType::Eos, gst::MessageType::Error]) {
+        Some(m) => match m.view() {
+            gst::MessageView::Error(e) => Err(e.error().to_string()),
+            _ => Ok(()),
+        },
+        None => Err("timed out".into()),
+    };
+    let _ = pipeline.set_state(gst::State::Null);
+    result
 }
 
 /// First frame of an Instagram-CDN video, scaled to fit `max` px on its long side, as BGRA.
 pub fn thumbnail(url: &str, max: u32) -> Result<Frame, String> {
-    crate::media::mta();
+    crate::media::init()?;
     let bytes = crate::cdn::get(url)?;
     // Unique per URL so parallel calls don't share a file.
     let name = format!("thumb-{:x}.mp4", {
@@ -42,38 +45,69 @@ pub fn thumbnail(url: &str, max: u32) -> Result<Frame, String> {
     });
     let path = temp_dir().join(name);
     std::fs::write(&path, &bytes).map_err(|x| x.to_string())?;
-    let result = (|| -> windows_core::Result<Frame> {
-        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.to_string_lossy().as_ref()))?.join()?;
-        let clip = MediaClip::CreateFromFileAsync(&file)?.join()?;
-        let comp = MediaComposition::new()?;
-        comp.Clips()?.Append(&clip)?;
-        let props = clip.GetVideoEncodingProperties()?;
-        let (vw, vh) = (props.Width()?.max(1), props.Height()?.max(1));
-        let scale = max as f32 / vw.max(vh) as f32;
-        let (w, h) = (((vw as f32 * scale) as i32).max(1), ((vh as f32 * scale) as i32).max(1));
-        let stream = comp.GetThumbnailAsync(TimeSpan { Duration: 0 }, w, h, VideoFramePrecision::NearestFrame)?.join()?;
-        let decoder = BitmapDecoder::CreateAsync(&stream)?.join()?;
-        let pixels = decoder
-            .GetPixelDataTransformedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Premultiplied, &BitmapTransform::new()?, ExifOrientationMode::IgnoreExifOrientation, ColorManagementMode::DoNotColorManage)?
-            .join()?
-            .DetachPixelData()?;
-        Ok(Frame { width: decoder.PixelWidth()?, height: decoder.PixelHeight()?, bgra: pixels.to_vec(), seq: 1 })
-    })()
-    .map_err(e);
+    let result = first_frame(&path).map(|(w, h, px)| {
+        let scale = (max as f32 / w.max(h) as f32).min(1.);
+        let (tw, th) = (((w as f32 * scale) as u32).max(1), ((h as f32 * scale) as u32).max(1));
+        Frame { width: tw, height: th, bgra: downscale(&px, w, h, tw, th), seq: 1 }
+    });
     let _ = std::fs::remove_file(&path);
     result
 }
 
-/// A voice note being recorded.
-pub struct Recorder {
-    capture: MediaCapture,
-    wav: PathBuf,
-    started: std::time::Instant,
+/// The first decoded frame of a local video file: (width, height, BGRA).
+fn first_frame(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), String> {
+    let uri = crate::media::glib_uri(path).ok_or("bad path")?;
+    let desc = format!("uridecodebin uri=\"{uri}\" ! videoconvert ! video/x-raw,format=BGRA ! appsink name=sink max-buffers=1");
+    let pipeline = gst::parse::launch(&desc).map_err(|e| e.to_string())?;
+    let bin = pipeline.clone().downcast::<gst::Bin>().map_err(|_| "not a bin")?;
+    let sink = bin.by_name("sink").and_then(|s| s.downcast::<gst_app::AppSink>().ok()).ok_or("no appsink")?;
+    pipeline.set_state(gst::State::Paused).map_err(|e| format!("open: {e}"))?;
+    let sample = sink.try_pull_preroll(gst::ClockTime::from_seconds(10));
+    let _ = pipeline.set_state(gst::State::Null);
+    let sample = sample.ok_or("no video frame")?;
+    let info = gstreamer_video::VideoInfo::from_caps(sample.caps().ok_or("no caps")?).map_err(|e| e.to_string())?;
+    let (w, h) = (info.width(), info.height());
+    let map = sample.buffer().ok_or("no buffer")?.map_readable().map_err(|e| e.to_string())?;
+    let stride = *info.stride().first().ok_or("no stride")? as usize;
+    let mut px = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h as usize {
+        px.extend_from_slice(map.as_slice().get(y * stride..y * stride + w as usize * 4).ok_or("short frame")?);
+    }
+    Ok((w, h, px))
 }
 
-// SAFETY: MediaCapture is a WinRT object used from MTA threads only (see `media::mta`); the
-// recorder is moved to a worker, used there, and never shared.
-unsafe impl Send for Recorder {}
+/// Box-filter `src` (sw×sh BGRA) down to tw×th. Thumbnails only shrink.
+fn downscale(src: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Vec<u8> {
+    if (sw, sh) == (tw, th) {
+        return src.to_vec();
+    }
+    let mut out = Vec::with_capacity((tw * th * 4) as usize);
+    for ty in 0..th {
+        let (y0, y1) = (ty * sh / th, ((ty + 1) * sh / th).max(ty * sh / th + 1));
+        for tx in 0..tw {
+            let (x0, x1) = (tx * sw / tw, ((tx + 1) * sw / tw).max(tx * sw / tw + 1));
+            let mut sum = [0u32; 4];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = ((y * sw + x) * 4) as usize;
+                    for c in 0..4 {
+                        sum[c] += src[i + c] as u32;
+                    }
+                }
+            }
+            let n = (y1 - y0) * (x1 - x0);
+            out.extend(sum.iter().map(|s| (s / n) as u8));
+        }
+    }
+    out
+}
+
+/// A voice note being recorded.
+pub struct Recorder {
+    pipeline: gst::Element,
+    wav: PathBuf,
+    started: Instant,
+}
 
 /// A finished voice note, ready to upload.
 pub struct VoiceClip {
@@ -85,28 +119,19 @@ pub struct VoiceClip {
 
 pub const WAVE_RATE: f32 = 10.0;
 
+/// AAC encoders in order of preference; gst-libav's `avenc_aac` is the one most systems have.
+const AAC_ENCODERS: [&str; 4] = ["fdkaacenc", "avenc_aac", "voaacenc", "faac"];
+
 impl Recorder {
-    /// Start recording from the default microphone. Fails if Windows denies microphone access.
+    /// Start recording from the default microphone (PipeWire / PulseAudio via `autoaudiosrc`).
     pub fn start() -> Result<Recorder, String> {
-        crate::media::mta();
-        let dir = temp_dir();
-        (|| -> windows_core::Result<Recorder> {
-            let capture = MediaCapture::new()?;
-            let settings = MediaCaptureInitializationSettings::new()?;
-            settings.SetStreamingCaptureMode(StreamingCaptureMode::Audio)?;
-            capture.InitializeWithSettingsAsync(&settings)?.join()?;
-            let folder = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(dir.to_string_lossy().as_ref()))?.join()?;
-            let file = folder.CreateFileAsync(&HSTRING::from("voice.wav"), CreationCollisionOption::ReplaceExisting)?.join()?;
-            capture.StartRecordToStorageFileAsync(&MediaEncodingProfile::CreateWav(AudioEncodingQuality::Medium)?, &file)?.join()?;
-            Ok(Recorder { capture, wav: dir.join("voice.wav"), started: std::time::Instant::now() })
-        })()
-        .map_err(|x| {
-            if x.code().0 as u32 == 0x8007_0005 {
-                "Microphone access is off for desktop apps (Windows Settings → Privacy → Microphone).".to_owned()
-            } else {
-                e(x)
-            }
-        })
+        crate::media::init()?;
+        let wav = temp_dir().join("voice.wav");
+        let loc = wav.to_str().ok_or("bad temp path")?.replace('"', "");
+        let desc = format!("autoaudiosrc ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,channels=1,rate=44100 ! wavenc ! filesink location=\"{loc}\"");
+        let pipeline = gst::parse::launch(&desc).map_err(|e| format!("microphone: {e}"))?;
+        pipeline.set_state(gst::State::Playing).map_err(|_| "couldn't open the microphone".to_owned())?;
+        Ok(Recorder { pipeline, wav, started: Instant::now() })
     }
 
     pub fn elapsed_ms(&self) -> u64 {
@@ -115,26 +140,29 @@ impl Recorder {
 
     /// Stop, then build the waveform and the M4A file.
     pub fn finish(self) -> Result<VoiceClip, String> {
-        self.capture.StopRecordAsync().map_err(e)?.join().map_err(e)?;
-        let _ = self.capture.Close();
+        // EOS lets wavenc write its header sizes before the file closes.
+        self.pipeline.send_event(gst::event::Eos::new());
+        let bus = self.pipeline.bus().ok_or("no bus")?;
+        let _ = bus.timed_pop_filtered(gst::ClockTime::from_seconds(5), &[gst::MessageType::Eos, gst::MessageType::Error]);
+        let _ = self.pipeline.set_state(gst::State::Null);
         let wav = std::fs::read(&self.wav).map_err(|x| x.to_string())?;
         let (amplitudes, duration_ms) = waveform(&wav).ok_or("couldn't read the recording")?;
         let m4a_path = self.wav.with_extension("m4a");
-        (|| -> windows_core::Result<()> {
-            let src = StorageFile::GetFileFromPathAsync(&HSTRING::from(self.wav.to_string_lossy().as_ref()))?.join()?;
-            let folder = StorageFolder::GetFolderFromPathAsync(&HSTRING::from(temp_dir().to_string_lossy().as_ref()))?.join()?;
-            let dst = folder.CreateFileAsync(&HSTRING::from("voice.m4a"), CreationCollisionOption::ReplaceExisting)?.join()?;
-            let prepared = MediaTranscoder::new()?.PrepareFileTranscodeAsync(&src, &dst, &MediaEncodingProfile::CreateM4a(AudioEncodingQuality::Medium)?)?.join()?;
-            if !prepared.CanTranscode()? {
-                return Err(windows_core::Error::new(windows_core::HRESULT(0x8000_4005u32 as i32), "can't convert the recording"));
-            }
-            prepared.TranscodeAsync()?.join()
-        })()
-        .map_err(e)?;
+        let enc = AAC_ENCODERS.iter().find(|e| gst::ElementFactory::find(e).is_some()).ok_or("no AAC encoder (install gst-libav)")?;
+        let (src, dst) = (self.wav.to_str().ok_or("bad path")?.replace('"', ""), m4a_path.to_str().ok_or("bad path")?.replace('"', ""));
+        let desc = format!("filesrc location=\"{src}\" ! wavparse ! audioconvert ! audioresample ! {enc} ! mp4mux ! filesink location=\"{dst}\"");
+        let pipeline = gst::parse::launch(&desc).map_err(|e| e.to_string())?;
+        run_to_end(&pipeline, Duration::from_secs(60)).map_err(|e| format!("can't convert the recording: {e}"))?;
         let m4a = std::fs::read(&m4a_path).map_err(|x| x.to_string())?;
         let _ = std::fs::remove_file(&self.wav);
         let _ = std::fs::remove_file(&m4a_path);
         Ok(VoiceClip { m4a, amplitudes, duration_ms })
+    }
+}
+
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        let _ = self.pipeline.set_state(gst::State::Null);
     }
 }
 
@@ -199,6 +227,14 @@ mod tests {
         v.extend((data.len() as u32).to_le_bytes());
         v.extend(data);
         v
+    }
+
+    #[test]
+    fn downscale_averages_blocks() {
+        // 2×1 → 1×1: the two pixels average.
+        assert_eq!(downscale(&[0, 0, 0, 255, 200, 100, 50, 255], 2, 1, 1, 1), vec![100, 50, 25, 255]);
+        let same = [1, 2, 3, 4];
+        assert_eq!(downscale(&same, 1, 1, 1, 1), same.to_vec());
     }
 
     #[test]
