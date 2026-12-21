@@ -1,65 +1,71 @@
-//! The WebView2 thread: an STA with its own message loop, one hidden window, one webview.
-//! Every COM call happens here; the app only sends `Command`s and gets replies over channels.
+//! The WebKitGTK thread: GTK's main loop, one hidden window, one webview on Instagram's own origin.
+//! Every GTK and WebKit call happens here; the app only sends `Command`s and gets replies over
+//! channels. A second, off-screen webview runs Instagram's inbox for its realtime socket, and a
+//! third Instagram's call page while a call is up.
+//!
+//! The injected scripts were written for WebView2 (`window.chrome.webview.postMessage`); a small
+//! shim maps that onto WebKit's `window.webkit.messageHandlers.lumen`, so they run unchanged.
 
-use std::{cell::RefCell, collections::HashMap, path::PathBuf, result::Result, sync::mpsc::{Receiver, Sender}};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    path::{Path, PathBuf},
+    result::Result,
+    sync::mpsc::{Receiver, Sender},
+};
 
-use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
-use windows::{
-    Win32::{
-        Foundation::{E_POINTER, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
-        UI::WindowsAndMessaging::*,
-    },
-    core::{Interface, PCWSTR, PWSTR, w},
+use gtk::prelude::*;
+use javascriptcore::ValueExt;
+use webkit2gtk::{
+    CookieManagerExt, CookiePersistentStorage, HardwareAccelerationPolicy, LoadEvent, PermissionRequest, PermissionRequestExt, SettingsExt, UserContentInjectedFrames, UserContentManager,
+    UserContentManagerExt, UserMediaPermissionRequest, UserScript, UserScriptInjectionTime, WebContext, WebContextExt, WebView, WebViewExt, WebsiteDataManager,
 };
 
 use crate::{CallEvent, Command, Event, Response, fetch_script};
 
 pub const BRIDGE_JS: &str = include_str!("bridge.js");
 const REALTIME_JS: &str = include_str!("realtime.js");
-/// Calls research probe, added to both webviews only when `LUMEN_CALL_PROBE=1`.
+/// Calls research probe, added to the webviews only when `LUMEN_CALL_PROBE=1`.
 const PROBE_JS: &str = include_str!("call_probe.js");
 /// Drives Instagram's call page in the hidden call webview.
 const CALL_JS: &str = include_str!("call.js");
+
+/// `window.chrome.webview.postMessage(m)` for WebKit. Messages always travel as one string:
+/// `S` + a plain string (bridge responses, read as-is) or `J` + JSON (control messages).
+const SHIM_JS: &str = r#"(() => {
+  const h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.lumen;
+  if (!h || (window.chrome && window.chrome.webview)) return;
+  window.chrome = window.chrome || {};
+  window.chrome.webview = { postMessage: (m) => h.postMessage(typeof m === "string" ? "S" + m : "J" + JSON.stringify(m)) };
+})();"#;
+
+/// Instagram serves its full web app to Safari; WebKitGTK's own user agent gets a reduced one.
+const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15";
 
 fn probe_on() -> bool {
     std::env::var("LUMEN_CALL_PROBE").is_ok_and(|v| v == "1")
 }
 
-/// Adds the probe script to `wv` (no-op unless probing).
-unsafe fn add_probe(wv: &ICoreWebView2) {
-    if probe_on() {
-        let js = CoTaskMemPWSTR::from(PROBE_JS);
-        let _ = unsafe { wv.AddScriptToExecuteOnDocumentCreated(*js.as_ref().as_pcwstr(), &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(|_, _| Ok(())))) };
-    }
-}
 /// Instagram's own web app runs here, hidden, only so its chat socket pushes "new activity" to Lumen.
 const REALTIME_URL: &str = "https://www.instagram.com/direct/inbox/";
 const IDLE_URL: &str = "https://www.instagram.com/robots.txt";
 const LOGIN_URL: &str = "https://www.instagram.com/accounts/login/";
 const LOGIN_SIZE: (i32, i32) = (460, 720);
-/// Slim profile, measured with the probe example: 6 processes / 91 MB private by default → 4 / ~71 MB.
-/// GPU work and the network service run inside the browser process, one renderer, no Translate.
-/// SmartScreen stays on: the login window is a real page and keeps Edge's phishing protection.
-/// The realtime page is never on screen: keep its timers (socket keepalives) from being throttled.
-/// `creen` auto-picks the whole screen for a call's screen share (no picker can show on a hidden
-/// page): it matches "Entire screen" and "Screen 1" by substring.
-/// shortcut: English screen names only, capture natively (Windows.Graphics.Capture) if other languages need it.
-const BROWSER_ARGS: &str = "--js-flags=--lite-mode --disable-gpu --disable-gpu-compositing --in-process-gpu --renderer-process-limit=1 --enable-features=NetworkServiceInProcess2 --disable-features=msEdgeTranslate,IntensiveWakeUpThrottling,BackgroundVideoTrackOptimization,BackgroundVideoPauseOptimization --disable-background-timer-throttling --disable-renderer-backgrounding --autoplay-policy=no-user-gesture-required --auto-select-desktop-capture-source=creen";
 
 type Reply = Sender<Result<Response, String>>;
 type OnEvent = Box<dyn Fn(Event) + Send>;
 
 struct Host {
-    hwnd: HWND,
-    env: ICoreWebView2Environment,
-    /// The hidden realtime page (its own never-shown window, so it can't cover the login window).
-    realtime: Option<ICoreWebView2Controller>,
+    /// The login window; hidden unless signing in.
+    window: gtk::Window,
+    context: WebContext,
+    webview: WebView,
+    /// The hidden realtime page, in an off-screen window so WebKit treats it as visible and
+    /// doesn't throttle its socket keepalives.
+    realtime: Option<(WebView, gtk::OffscreenWindow)>,
     realtime_started: bool,
-    /// Instagram's call page while a call is up (hidden, lean; closed on hang-up) and its window.
-    call: Option<(ICoreWebView2Controller, HWND)>,
-    controller: ICoreWebView2Controller,
-    webview: ICoreWebView2,
+    /// Instagram's call page while a call is up (closed on hang-up).
+    call: Option<(WebView, gtk::OffscreenWindow)>,
     on_event: OnEvent,
     /// The bridge on the idle page has reported in; requests can run.
     ready: bool,
@@ -71,18 +77,39 @@ struct Host {
     queued: Vec<(u64, String)>,
 }
 
-thread_local!(static HOST: RefCell<Option<Host>> = const { RefCell::new(None) });
+thread_local! {
+    static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+    static COMMANDS: RefCell<Option<Receiver<Command>>> = const { RefCell::new(None) };
+}
 
-pub(crate) fn wake(thread_id: u32) {
-    // An unhandled thread message just breaks GetMessage so the command queue gets drained.
-    unsafe {
-        let _ = PostThreadMessageW(thread_id, WM_APP, WPARAM(0), LPARAM(0));
+/// Run queued commands on the GTK thread. `g_main_context_invoke` from another thread queues
+/// the closure onto the thread that owns the default context: this one.
+pub(crate) fn wake(_thread_id: u32) {
+    glib::MainContext::default().invoke(drain);
+}
+
+fn drain() {
+    loop {
+        let cmd = COMMANDS.with(|c| c.borrow().as_ref().and_then(|rx| rx.try_recv().ok()));
+        let Some(cmd) = cmd else { return };
+        if !handle(cmd) {
+            gtk::main_quit();
+            return;
+        }
     }
 }
 
 pub(crate) fn run(profile_dir: PathBuf, rx: Receiver<Command>, id_tx: Sender<u32>, on_event: OnEvent) {
-    let _ = id_tx.send(unsafe { GetCurrentThreadId() });
-    let host = match unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok().map_err(|e| e.to_string()).and_then(|_| create(&profile_dir)) {
+    // The default main context belongs to whichever thread acquires it first; take it here, before
+    // anything else in the process can, so `wake` always lands on this thread.
+    let ctx = glib::MainContext::default();
+    let _guard = ctx.acquire();
+    let _ = id_tx.send(0);
+    if let Err(e) = gtk::init() {
+        on_event(Event::Failed(format!("GTK couldn't start (no display?): {e}")));
+        return;
+    }
+    let host = match create(&profile_dir) {
         Ok(h) => h,
         Err(e) => {
             // Dropping `rx` makes every later reply channel fail fast instead of hanging.
@@ -90,208 +117,145 @@ pub(crate) fn run(profile_dir: PathBuf, rx: Receiver<Command>, id_tx: Sender<u32
             return;
         }
     };
+    COMMANDS.with(|c| *c.borrow_mut() = Some(rx));
     HOST.with(|h| *h.borrow_mut() = Some(Host { on_event, ..host }));
     navigate_idle();
-
-    let mut msg = MSG::default();
-    loop {
-        while let Ok(cmd) = rx.try_recv() {
-            if !handle(cmd) {
-                return;
-            }
-        }
-        unsafe {
-            if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
-                return;
-            }
-            if msg.message != WM_APP {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-    }
+    // Commands sent before the loop existed.
+    drain();
+    gtk::main();
 }
 
-/// Window, environment, controller, bridge script and event handlers. `on_event` is filled in by the caller.
-fn create(profile_dir: &std::path::Path) -> Result<Host, String> {
-    let hwnd = unsafe { create_window() }.map_err(|e| format!("window: {e}"))?;
+fn settings(hidden: bool) -> webkit2gtk::Settings {
+    let s = webkit2gtk::Settings::new();
+    s.set_user_agent(Some(USER_AGENT));
+    s.set_enable_developer_extras(cfg!(debug_assertions));
+    s.set_javascript_can_access_clipboard(false);
+    s.set_enable_back_forward_navigation_gestures(false);
+    if hidden {
+        // Never painted: no GPU memory for it.
+        s.set_hardware_acceleration_policy(HardwareAccelerationPolicy::Never);
+    }
+    s
+}
+
+/// A content manager with the message shim, then `scripts`, at document start in the top frame.
+fn content_manager(scripts: &[&str]) -> UserContentManager {
+    let ucm = UserContentManager::new();
+    ucm.register_script_message_handler("lumen");
+    for js in std::iter::once(&SHIM_JS).chain(scripts) {
+        ucm.add_script(&UserScript::new(js, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
+    }
+    if probe_on() {
+        ucm.add_script(&UserScript::new(PROBE_JS, UserContentInjectedFrames::TopFrame, UserScriptInjectionTime::Start, &[], &[]));
+    }
+    ucm
+}
+
+/// The string a page posted, split into ours: a plain string (`S…`) or a JSON value (`J…`).
+#[derive(Debug, PartialEq)]
+enum Posted {
+    Text(String),
+    Json(serde_json::Value),
+}
+
+fn parse_posted(raw: &str) -> Option<Posted> {
+    if let Some(s) = raw.strip_prefix('S') {
+        return Some(Posted::Text(s.to_owned()));
+    }
+    raw.strip_prefix('J').and_then(|j| serde_json::from_str(j).ok()).map(Posted::Json)
+}
+
+fn on_posted(ucm: &UserContentManager, f: impl Fn(Posted) + 'static) {
+    ucm.connect_script_message_received(Some("lumen"), move |_, result| {
+        if let Some(p) = result.js_value().map(|v| v.to_str().to_string()).as_deref().and_then(parse_posted) {
+            f(p);
+        }
+    });
+}
+
+/// Window, context, webview, bridge script and event handlers. `on_event` is filled in by the caller.
+fn create(profile_dir: &Path) -> Result<Host, String> {
     let _ = std::fs::create_dir_all(profile_dir);
-
-    let options = CoreWebView2EnvironmentOptions::default();
-    // LUMEN_WEBVIEW2_ARGS overrides the flags, for memory experiments without a rebuild.
-    let args = std::env::var("LUMEN_WEBVIEW2_ARGS").unwrap_or_else(|_| BROWSER_ARGS.into());
-    unsafe { options.set_additional_browser_arguments(args) };
-    let options: ICoreWebView2EnvironmentOptions = options.into();
-    let folder = CoTaskMemPWSTR::from(profile_dir.to_string_lossy().as_ref());
-    let (tx, rx) = std::sync::mpsc::channel();
-    CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
-        Box::new(move |handler| unsafe {
-            CreateCoreWebView2EnvironmentWithOptions(PCWSTR::null(), *folder.as_ref().as_pcwstr(), &options, &handler)
-                .map_err(webview2_com::Error::WindowsError)
-        }),
-        Box::new(move |code, env| {
-            code?;
-            tx.send(env.ok_or_else(|| windows::core::Error::from(E_POINTER))).expect("env channel");
-            Ok(())
-        }),
-    )
-    .map_err(|e| format!("environment (is the WebView2 runtime installed?): {e:?}"))?;
-    let env = rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-
-    let env_keep = env.clone();
-    let (tx, rx) = std::sync::mpsc::channel();
-    CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
-        Box::new(move |handler| unsafe { env.CreateCoreWebView2Controller(hwnd, &handler).map_err(webview2_com::Error::WindowsError) }),
-        Box::new(move |code, controller| {
-            code?;
-            tx.send(controller.ok_or_else(|| windows::core::Error::from(E_POINTER))).expect("controller channel");
-            Ok(())
-        }),
-    )
-    .map_err(|e| format!("controller: {e:?}"))?;
-    let controller = rx.recv().map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
-
-    unsafe {
-        controller.SetIsVisible(false).map_err(|e| e.to_string())?;
-        let webview = controller.CoreWebView2().map_err(|e| e.to_string())?;
-        let settings = webview.Settings().map_err(|e| e.to_string())?;
-        let _ = settings.SetAreDefaultContextMenusEnabled(false);
-        let _ = settings.SetIsStatusBarEnabled(false);
-        let _ = settings.SetIsZoomControlEnabled(false);
-        let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
-
-        let script = BRIDGE_JS.to_string();
-        let wv = webview.clone();
-        AddScriptToExecuteOnDocumentCreatedCompletedHandler::wait_for_async_operation(
-            Box::new(move |handler| {
-                let js = CoTaskMemPWSTR::from(script.as_str());
-                wv.AddScriptToExecuteOnDocumentCreated(*js.as_ref().as_pcwstr(), &handler).map_err(webview2_com::Error::WindowsError)
-            }),
-            Box::new(|code, _id| code),
-        )
-        .map_err(|e| format!("bridge script: {e:?}"))?;
-        add_probe(&webview);
-
-        let mut token = 0;
-        webview
-            .add_WebMessageReceived(
-                &WebMessageReceivedEventHandler::create(Box::new(|_, args| {
-                    if let Some(args) = args {
-                        // Responses are plain strings (read as-is, no JSON); control messages are objects.
-                        let mut raw = PWSTR::null();
-                        if args.TryGetWebMessageAsString(&mut raw).is_ok() {
-                            if let Some((id, status, body)) = parse_response(CoTaskMemPWSTR::from(raw).to_string()) {
-                                on_response(id, status, body);
-                            }
-                        } else {
-                            let mut raw = PWSTR::null();
-                            if args.WebMessageAsJson(&mut raw).is_ok() {
-                                on_message(&CoTaskMemPWSTR::from(raw).to_string());
-                            }
-                        }
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )
-            .map_err(|e| e.to_string())?;
-        webview
-            .add_NavigationCompleted(
-                &NavigationCompletedEventHandler::create(Box::new(|_, args| {
-                    let ok = args.map(|a| {
-                        let mut ok = windows::core::BOOL::default();
-                        let _ = a.IsSuccess(&mut ok);
-                        ok.as_bool()
-                    });
-                    with_host(|h| {
-                        h.navigating = false;
-                        if ok == Some(false) && !h.logging_in {
-                            fail_all(h, "instagram.com could not be reached");
-                        }
-                    });
-                    Ok(())
-                })),
-                &mut token,
-            )
-            .map_err(|e| e.to_string())?;
-
-        Ok(Host {
-            hwnd,
-            env: env_keep,
-            realtime: None,
-            realtime_started: false,
-            call: None,
-            controller,
-            webview,
-            on_event: Box::new(|_| {}),
-            ready: false,
-            navigating: false,
-            logging_in: false,
-            next_id: 1,
-            pending: HashMap::new(),
-            queued: Vec::new(),
-        })
+    let dir = |d: &str| profile_dir.join(d).to_string_lossy().into_owned();
+    let data = WebsiteDataManager::builder().base_data_directory(dir("data")).base_cache_directory(dir("cache")).build();
+    let context = WebContext::with_website_data_manager(&data);
+    if let Some(cookies) = context.cookie_manager() {
+        cookies.set_persistent_storage(&dir("cookies.sqlite"), CookiePersistentStorage::Sqlite);
     }
-}
 
-unsafe fn create_window() -> windows::core::Result<HWND> {
-    unsafe {
-        let instance = HINSTANCE(GetModuleHandleW(None)?.0);
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: instance,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: w!("LumenWebView2Host"),
-            ..Default::default()
-        };
-        RegisterClassW(&class);
-        // Created hidden; it only ever appears for login.
-        CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("LumenWebView2Host"),
-            w!("Sign in to Instagram · taqueria"),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            LOGIN_SIZE.0,
-            LOGIN_SIZE.1,
-            None,
-            None,
-            Some(instance),
-            None,
-        )
-    }
-}
-
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_CLOSE => {
-            // Closing the login window cancels login; the window is only ever hidden, never destroyed.
-            with_host(|h| {
-                if h.logging_in {
-                    h.logging_in = false;
-                    hide(h);
-                    (h.on_event)(Event::LoginClosed);
-                    navigate_idle_on(h);
-                }
-            });
-            LRESULT(0)
+    let ucm = content_manager(&[BRIDGE_JS]);
+    on_posted(&ucm, |p| match p {
+        // Responses are plain strings (read as-is); control messages are objects.
+        Posted::Text(s) => {
+            if let Some((id, status, body)) = parse_response(s) {
+                on_response(id, status, body);
+            }
         }
-        WM_SIZE => {
-            with_host(fit);
-            LRESULT(0)
+        Posted::Json(v) => on_message(&v),
+    });
+    let webview = WebView::builder().web_context(&context).user_content_manager(&ucm).settings(&settings(false)).build();
+    webview.connect_load_failed(|_, _, _, _| {
+        with_host(|h| {
+            if !h.logging_in {
+                fail_all(h, "instagram.com could not be reached");
+            }
+        });
+        false
+    });
+    webview.connect_load_changed(|_, e| {
+        if e == LoadEvent::Finished {
+            with_host(|h| h.navigating = false);
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+    });
+    // Only the login window ever shows this webview; nothing in it needs the mic or a location.
+    webview.connect_permission_request(|_, r| {
+        r.deny();
+        true
+    });
+
+    let window = gtk::Window::new(gtk::WindowType::Toplevel);
+    window.set_title("Sign in to Instagram · taqueria");
+    window.set_default_size(LOGIN_SIZE.0, LOGIN_SIZE.1);
+    window.set_position(gtk::WindowPosition::Center);
+    window.add(&webview);
+    // Closing the login window cancels login; the window is only ever hidden, never destroyed.
+    window.connect_delete_event(|w, _| {
+        w.hide();
+        with_host(|h| {
+            if h.logging_in {
+                h.logging_in = false;
+                (h.on_event)(Event::LoginClosed);
+                navigate_idle_on(h);
+            }
+        });
+        glib::Propagation::Stop
+    });
+    webview.show();
+
+    Ok(Host {
+        window,
+        context,
+        webview,
+        realtime: None,
+        realtime_started: false,
+        call: None,
+        on_event: Box::new(|_| {}),
+        ready: false,
+        navigating: false,
+        logging_in: false,
+        next_id: 1,
+        pending: HashMap::new(),
+        queued: Vec::new(),
+    })
 }
 
-/// Borrow the host unless it's already borrowed further up the stack (re-entrant window messages).
+/// Borrow the host unless it's already borrowed further up the stack (re-entrant signals).
 fn with_host(f: impl FnOnce(&mut Host)) {
     HOST.with(|h| {
-        if let Ok(mut h) = h.try_borrow_mut() {
-            if let Some(h) = h.as_mut() {
-                f(h);
-            }
+        if let Ok(mut h) = h.try_borrow_mut()
+            && let Some(h) = h.as_mut()
+        {
+            f(h);
         }
     });
 }
@@ -317,66 +281,40 @@ fn handle(cmd: Command) -> bool {
         Command::ShowLogin => show_login(h),
         Command::CallOpen { url, start } => open_call(h, url, start),
         Command::CallJoin { thread, video } => match &h.realtime {
-            Some(c) => run_js(c, &format!("window.__lumenJoin&&window.__lumenJoin(\"{thread}\",{video})")),
+            Some((wv, _)) => run_js(wv, &format!("window.__lumenJoin&&window.__lumenJoin(\"{thread}\",{video})")),
             None => open_call(h, format!("https://www.instagram.com/call/?has_video={video}&ig_thread_id={thread}"), true),
         },
         Command::CallCmd(cmd) => {
-            if let Some((c, _)) = &h.call {
-                run_js(c, &format!("window.__lumenCall&&window.__lumenCall.cmd({})", serde_json::Value::from(cmd)));
+            if let Some((wv, _)) = &h.call {
+                run_js(wv, &format!("window.__lumenCall&&window.__lumenCall.cmd({})", serde_json::Value::from(cmd)));
             }
         }
         Command::CallClose => close_call(h),
         Command::Typing { thread, on } => {
             // Digits only (checked in `Net::typing`), so it can sit in the script as a string.
-            if let Some(c) = &h.realtime {
-                run_js(c, &format!("window.__lumenTyping&&window.__lumenTyping(\"{thread}\",{on})"));
+            if let Some((wv, _)) = &h.realtime {
+                run_js(wv, &format!("window.__lumenTyping&&window.__lumenTyping(\"{thread}\",{on})"));
             }
         }
         Command::CallAnswer(join) => {
-            if let Some(c) = &h.realtime {
-                run_js(c, &format!("window.__lumenAnswer&&window.__lumenAnswer({join})"));
+            if let Some((wv, _)) = &h.realtime {
+                run_js(wv, &format!("window.__lumenAnswer&&window.__lumenAnswer({join})"));
             }
         }
         Command::DebugOpen(url) => {
             h.ready = false;
-            // LUMEN_PROBE_LEAN=1: hidden, low memory target, no images/fonts/CSS (what a call webview would use).
-            let lean = std::env::var("LUMEN_PROBE_LEAN").is_ok_and(|v| v == "1");
-            slim(h, lean);
-            unsafe {
-                if lean {
-                    for ctx in [COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET] {
-                        let _ = h.webview.AddWebResourceRequestedFilter(w!("*"), ctx);
-                    }
-                    let env = h.env.clone();
-                    let mut blk = 0;
-                    let _ = h.webview.add_WebResourceRequested(
-                        &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-                            if let (Some(a), Ok(r)) = (args, env.CreateWebResourceResponse(None::<&IStream>, 403, w!("Blocked"), w!(""))) {
-                                let _ = a.SetResponse(&r);
-                            }
-                            Ok(())
-                        })),
-                        &mut blk,
-                    );
-                } else {
-                    let _ = SetWindowPos(h.hwnd, None, 80, 80, 1100, 800, SWP_NOZORDER);
-                    let _ = ShowWindow(h.hwnd, SW_SHOWNORMAL);
-                    let _ = h.controller.SetIsVisible(true);
-                }
-            }
-            fit(h);
+            h.window.resize(1100, 800);
+            h.window.show();
             navigate(h, &url);
         }
         Command::Shutdown => {
             fail_all(h, "shutting down");
             close_call(h);
-            unsafe {
-                if let Some(rt) = h.realtime.take() {
-                    let _ = rt.Close();
-                }
-                let _ = h.controller.Close();
-                PostQuitMessage(0);
+            if let Some((wv, w)) = h.realtime.take() {
+                wv.stop_loading();
+                unsafe { w.destroy() };
             }
+            unsafe { h.window.destroy() };
             keep = false;
         }
     });
@@ -404,14 +342,12 @@ fn on_response(id: u64, status: u16, body: String) {
     });
 }
 
-fn on_message(json: &str) {
-    let Ok(msg) = serde_json::from_str::<serde_json::Value>(json) else { return };
+fn on_message(msg: &serde_json::Value) {
     let user = msg["user"].as_str().map(str::to_owned);
     with_host(|h| match msg["type"].as_str() {
         Some("probe") => (h.on_event)(Event::Probe(msg["text"].as_str().unwrap_or_default().to_owned())),
         Some("ready") if !h.logging_in => {
             h.ready = true;
-            slim(h, true);
             for (id, script) in std::mem::take(&mut h.queued) {
                 exec(h, id, &script);
             }
@@ -422,7 +358,7 @@ fn on_message(json: &str) {
         }
         Some("session") if h.logging_in => {
             h.logging_in = false;
-            hide(h);
+            h.window.hide();
             navigate_idle_on(h);
             (h.on_event)(Event::LoggedIn { user_id: user.unwrap_or_default() });
         }
@@ -430,8 +366,6 @@ fn on_message(json: &str) {
     });
 }
 
-/// Open the hidden realtime page once a session exists. Non-blocking: the controller arrives later
-/// on this thread's message loop (a blocking wait here would drop bridge replies meanwhile).
 /// A `{type:"call", …}` message from call.js or realtime.js.
 fn call_event(v: &serde_json::Value) -> Option<CallEvent> {
     if let Some(caller) = v["ringing"].as_str() {
@@ -477,119 +411,67 @@ fn call_event(v: &serde_json::Value) -> Option<CallEvent> {
     s.is_object().then(|| CallEvent::Speaking { me: s["me"].as_bool() == Some(true), peers: s["peers"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_owned)).collect() })
 }
 
-fn run_js(c: &ICoreWebView2Controller, js: &str) {
-    let js = CoTaskMemPWSTR::from(js);
-    unsafe {
-        if let Ok(wv) = c.CoreWebView2() {
-            let _ = wv.ExecuteScript(*js.as_ref().as_pcwstr(), &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))));
+fn run_js(wv: &WebView, js: &str) {
+    // `void 0`: nothing comes back, so WebKit never has to serialize a promise or a DOM node.
+    wv.evaluate_javascript(&format!("{js};void 0"), None, None, gio::Cancellable::NONE, |r| {
+        if let Err(e) = r {
+            eprintln!("[net] script: {e}");
         }
-    }
+    });
 }
 
-/// Instagram's call page in its own never-shown window: hidden, lean (no images/fonts/CSS, low
-/// memory target), mic and camera allowed for instagram.com only. One call at a time.
+/// A webview for a page nobody sees, in an off-screen window (so WebKit counts it as visible).
+fn hidden_webview(context: &WebContext, ucm: &UserContentManager) -> (WebView, gtk::OffscreenWindow) {
+    let wv = WebView::builder().web_context(context).user_content_manager(ucm).settings(&settings(true)).build();
+    let w = gtk::OffscreenWindow::new();
+    w.set_default_size(800, 600);
+    w.add(&wv);
+    w.show_all();
+    (wv, w)
+}
+
+/// Instagram's call page, off-screen, mic and camera allowed for instagram.com only. One call
+/// at a time.
 fn open_call(h: &mut Host, url: String, start: bool) {
     close_call(h);
-    let hwnd = match unsafe { create_window() } {
-        Ok(w) => w,
-        Err(e) => return eprintln!("[net] call window: {e}"),
-    };
-    let env = h.env.clone();
-    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |code, controller| {
-        let Some(c) = controller.filter(|_| code.is_ok()) else {
-            eprintln!("[net] call: no controller ({code:?})");
-            return Ok(());
-        };
-        if let Err(e) = unsafe { setup_call(&c, &env, &url, start) } {
-            eprintln!("[net] call: {e}");
+    // First load only rings; a reload of the same call page must not ring again.
+    let flag = if start { "if(!sessionStorage.getItem('lumen-started')){sessionStorage.setItem('lumen-started','1');window.__lumenStart=true}" } else { "" };
+    // Saved devices go in before Instagram asks for the mic and camera.
+    let devices = crate::CALL_DEVICES.lock().unwrap().clone();
+    let devices = if devices.is_empty() { String::new() } else { format!("window.__lumenDevices={devices};") };
+    let script = format!("{flag}\n{devices}\n{CALL_JS}");
+    let ucm = content_manager(&[&script]);
+    on_posted(&ucm, |p| {
+        if let Posted::Json(v) = p
+            && v["type"] == "call"
+            && let Some(e) = call_event(&v)
+        {
+            with_host(|h| (h.on_event)(Event::Call(e)));
         }
-        with_host(|h| h.call = Some((c, hwnd)));
-        Ok(())
-    }));
-    if let Err(e) = unsafe { h.env.CreateCoreWebView2Controller(hwnd, &handler) } {
-        eprintln!("[net] call: {e}");
+    });
+    let (wv, w) = hidden_webview(&h.context, &ucm);
+    if let Some(s) = WebViewExt::settings(&wv) {
+        s.set_enable_media_stream(true);
+        s.set_enable_webrtc(true);
+        s.set_media_playback_requires_user_gesture(false);
     }
+    wv.connect_permission_request(|wv, r| {
+        let ours = wv.uri().is_some_and(|u| u.starts_with("https://www.instagram.com/"));
+        if ours && r.is::<UserMediaPermissionRequest>() {
+            r.allow();
+        } else {
+            r.deny();
+        }
+        true
+    });
+    wv.load_uri(&url);
+    h.call = Some((wv, w));
 }
 
 fn close_call(h: &mut Host) {
-    if let Some((c, hwnd)) = h.call.take() {
-        unsafe {
-            let _ = c.Close();
-            let _ = DestroyWindow(hwnd);
-        }
-    }
-}
-
-unsafe fn setup_call(c: &ICoreWebView2Controller, env: &ICoreWebView2Environment, url: &str, start: bool) -> windows::core::Result<()> {
-    unsafe {
-        c.SetIsVisible(false)?;
-        let wv = c.CoreWebView2()?;
-        if let Ok(w19) = wv.cast::<ICoreWebView2_19>() {
-            let _ = w19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-        }
-        // Never painted: refuse what only matters on screen (phase 0: 247 MB → 119 MB). Media is WebRTC, not affected.
-        for ctx in [COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET] {
-            wv.AddWebResourceRequestedFilter(w!("*"), ctx)?;
-        }
-        let env = env.clone();
-        let mut token = 0;
-        wv.add_WebResourceRequested(
-            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-                if let (Some(a), Ok(r)) = (args, env.CreateWebResourceResponse(None::<&IStream>, 403, w!("Blocked"), w!(""))) {
-                    let _ = a.SetResponse(&r);
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
-        wv.add_PermissionRequested(
-            &PermissionRequestedEventHandler::create(Box::new(|_, args| {
-                let Some(a) = args else { return Ok(()) };
-                let mut uri = PWSTR::null();
-                let _ = a.Uri(&mut uri);
-                let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
-                let _ = a.PermissionKind(&mut kind);
-                let ours = CoTaskMemPWSTR::from(uri).to_string().starts_with("https://www.instagram.com/");
-                let media = kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE || kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA;
-                let _ = a.SetState(if ours && media { COREWEBVIEW2_PERMISSION_STATE_ALLOW } else { COREWEBVIEW2_PERMISSION_STATE_DENY });
-                Ok(())
-            })),
-            &mut token,
-        )?;
-        wv.add_WebMessageReceived(
-            &WebMessageReceivedEventHandler::create(Box::new(|_, args| {
-                let Some(args) = args else { return Ok(()) };
-                let mut raw = PWSTR::null();
-                if args.WebMessageAsJson(&mut raw).is_ok() {
-                    let v: serde_json::Value = serde_json::from_str(&CoTaskMemPWSTR::from(raw).to_string()).unwrap_or_default();
-                    if v["type"] == "call"
-                        && let Some(e) = call_event(&v)
-                    {
-                        with_host(|h| (h.on_event)(Event::Call(e)));
-                    }
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
-        // First load only rings; a reload of the same call page must not ring again.
-        let flag = if start { "if(!sessionStorage.getItem('lumen-started')){sessionStorage.setItem('lumen-started','1');window.__lumenStart=true}" } else { "" };
-        // Saved devices go in before Instagram asks for the mic and camera.
-        let devices = crate::CALL_DEVICES.lock().unwrap().clone();
-        let devices = if devices.is_empty() { String::new() } else { format!("window.__lumenDevices={devices};") };
-        let script = format!("{flag}\n{devices}\n{CALL_JS}");
-        let nav = wv.clone();
-        let url = url.to_owned();
-        let js = CoTaskMemPWSTR::from(script.as_str());
-        wv.AddScriptToExecuteOnDocumentCreated(
-            *js.as_ref().as_pcwstr(),
-            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, _| {
-                let url = CoTaskMemPWSTR::from(url.as_str());
-                let _ = nav.Navigate(*url.as_ref().as_pcwstr());
-                Ok(())
-            })),
-        )?;
-        Ok(())
+    if let Some((wv, w)) = h.call.take() {
+        wv.stop_loading();
+        unsafe { w.destroy() };
     }
 }
 
@@ -597,150 +479,74 @@ fn start_realtime(h: &mut Host) {
     if std::mem::replace(&mut h.realtime_started, true) {
         return;
     }
-    let hwnd = match unsafe { create_window() } {
-        Ok(w) => w,
-        Err(e) => return eprintln!("[net] realtime window: {e}"),
-    };
-    let env = h.env.clone();
-    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |code, controller| {
-        let Some(c) = controller.filter(|_| code.is_ok()) else {
-            eprintln!("[net] realtime: no controller ({code:?})");
-            return Ok(());
-        };
-        if let Err(e) = unsafe { setup_realtime(&c, &env) } {
-            eprintln!("[net] realtime: {e}");
-        }
-        with_host(|h| h.realtime = Some(c));
-        Ok(())
-    }));
-    if let Err(e) = unsafe { h.env.CreateCoreWebView2Controller(hwnd, &handler) } {
-        eprintln!("[net] realtime: {e}");
-    }
-}
-
-unsafe fn setup_realtime(c: &ICoreWebView2Controller, env: &ICoreWebView2Environment) -> windows::core::Result<()> {
-    unsafe {
-        // Hidden: Chromium paints nothing and drops its tiles. The socket keeps running (timer
-        // throttling is off in BROWSER_ARGS).
-        c.SetIsVisible(false)?;
-        let wv = c.CoreWebView2()?;
-        if let Ok(w19) = wv.cast::<ICoreWebView2_19>() {
-            let _ = w19.SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
-        }
-        // Nobody sees this page: images, video, fonts and CSS are refused before they download.
-        for ctx in [COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_MEDIA, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_FONT, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_STYLESHEET] {
-            wv.AddWebResourceRequestedFilter(w!("*"), ctx)?;
-        }
-        let env = env.clone();
-        let mut blk = 0;
-        wv.add_WebResourceRequested(
-            &WebResourceRequestedEventHandler::create(Box::new(move |_, args| {
-                if let (Some(a), Ok(r)) = (args, env.CreateWebResourceResponse(None::<&IStream>, 403, w!("Blocked"), w!(""))) {
-                    let _ = a.SetResponse(&r);
+    let ucm = content_manager(&[REALTIME_JS]);
+    on_posted(&ucm, |p| {
+        let Posted::Json(v) = p else { return };
+        match v["type"].as_str() {
+            Some("rt") => with_host(|h| (h.on_event)(Event::Realtime)),
+            Some("msg") => {
+                if let Some(thread) = v["thread"].as_str().filter(|t| !t.is_empty()) {
+                    with_host(|h| (h.on_event)(Event::NewMessage { thread: thread.to_owned() }));
                 }
-                Ok(())
-            })),
-            &mut blk,
-        )?;
-        let settings = wv.Settings()?;
-        let _ = settings.SetAreDefaultContextMenusEnabled(false);
-        let _ = settings.SetAreDevToolsEnabled(cfg!(debug_assertions));
-        // No sounds and no web notifications from Instagram's page: Lumen shows its own.
-        if let Ok(w8) = wv.cast::<ICoreWebView2_8>() {
-            let _ = w8.SetIsMuted(true);
+            }
+            Some("call") => {
+                eprintln!("[net] call from inbox page: {}", if v["ringing"].is_string() { "ringing" } else if v["ringEnded"].is_boolean() { "ring ended" } else { "open" });
+                // Joining from the ring dialog: open its call page in our hidden call webview.
+                if let Some(url) = v["open"].as_str().filter(|u| u.starts_with("https://www.instagram.com/call/")) {
+                    let url = url.to_owned();
+                    with_host(|h| open_call(h, url, true));
+                } else if let Some(e) = call_event(&v) {
+                    with_host(|h| (h.on_event)(Event::Call(e)));
+                }
+            }
+            Some("probe") => {
+                let text = v["text"].as_str().unwrap_or_default().to_owned();
+                with_host(|h| (h.on_event)(Event::Probe(format!("[inbox] {text}"))));
+            }
+            Some("typing") => {
+                let (thread, sender) = (v["thread"].as_str().unwrap_or_default(), v["sender"].as_str().unwrap_or_default());
+                if !thread.is_empty() && !sender.is_empty() {
+                    let on = v["on"].as_bool().unwrap_or(false);
+                    with_host(|h| (h.on_event)(Event::Typing { thread: thread.to_owned(), sender: sender.to_owned(), on }));
+                }
+            }
+            Some("presence") => {
+                let people = v["people"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_str()?.to_owned(), p[1].as_bool().unwrap_or(false), p[2].as_i64().unwrap_or(0)))).collect();
+                with_host(|h| (h.on_event)(Event::Presence(people)));
+            }
+            Some("rt-open") => {
+                eprintln!("[net] realtime socket open");
+                crate::watch::set_socket(true);
+            }
+            Some("rt-closed") => {
+                eprintln!("[net] realtime socket closed");
+                crate::watch::set_socket(false);
+            }
+            _ => {}
         }
-        let mut token = 0;
-        wv.add_PermissionRequested(
-            &PermissionRequestedEventHandler::create(Box::new(|_, args| {
-                if let Some(a) = args {
-                    let _ = a.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
-        wv.add_WebMessageReceived(
-            &WebMessageReceivedEventHandler::create(Box::new(|_, args| {
-                let Some(args) = args else { return Ok(()) };
-                let mut raw = PWSTR::null();
-                if args.WebMessageAsJson(&mut raw).is_ok() {
-                    let json = CoTaskMemPWSTR::from(raw).to_string();
-                    let kind = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["type"].as_str().map(str::to_owned));
-                    match kind.as_deref() {
-                        Some("rt") => with_host(|h| (h.on_event)(Event::Realtime)),
-                        Some("msg") => {
-                            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-                            if let Some(thread) = v["thread"].as_str().filter(|t| !t.is_empty()) {
-                                with_host(|h| (h.on_event)(Event::NewMessage { thread: thread.to_owned() }));
-                            }
-                        }
-                        Some("call") => {
-                            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-                            eprintln!("[net] call from inbox page: {}", if v["ringing"].is_string() { "ringing" } else if v["ringEnded"].is_boolean() { "ring ended" } else { "open" });
-                            // Joining from the ring dialog: open its call page in our hidden call webview.
-                            if let Some(url) = v["open"].as_str().filter(|u| u.starts_with("https://www.instagram.com/call/")) {
-                                let url = url.to_owned();
-                                with_host(|h| open_call(h, url, true));
-                            } else if let Some(e) = call_event(&v) {
-                                with_host(|h| (h.on_event)(Event::Call(e)));
-                            }
-                        }
-                        Some("probe") => {
-                            let text = serde_json::from_str::<serde_json::Value>(&json).ok().and_then(|v| v["text"].as_str().map(str::to_owned)).unwrap_or_default();
-                            with_host(|h| (h.on_event)(Event::Probe(format!("[inbox] {text}"))));
-                        }
-                        Some("typing") => {
-                            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-                            let (thread, sender) = (v["thread"].as_str().unwrap_or_default(), v["sender"].as_str().unwrap_or_default());
-                            if !thread.is_empty() && !sender.is_empty() {
-                                let on = v["on"].as_bool().unwrap_or(false);
-                                with_host(|h| (h.on_event)(Event::Typing { thread: thread.to_owned(), sender: sender.to_owned(), on }));
-                            }
-                        }
-                        Some("presence") => {
-                            let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-                            let people = v["people"].as_array().into_iter().flatten().filter_map(|p| Some((p[0].as_str()?.to_owned(), p[1].as_bool().unwrap_or(false), p[2].as_i64().unwrap_or(0)))).collect();
-                            with_host(|h| (h.on_event)(Event::Presence(people)));
-                        }
-                        Some("rt-open") => {
-                            eprintln!("[net] realtime socket open");
-                            crate::watch::set_socket(true);
-                        }
-                        Some("rt-closed") => {
-                            eprintln!("[net] realtime socket closed");
-                            crate::watch::set_socket(false);
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(())
-            })),
-            &mut token,
-        )?;
-        add_probe(&wv);
-        // Navigate once the hook is registered, so it's in place before Instagram's code runs.
-        let nav = wv.clone();
-        let js = CoTaskMemPWSTR::from(REALTIME_JS);
-        wv.AddScriptToExecuteOnDocumentCreated(
-            *js.as_ref().as_pcwstr(),
-            &AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, _| {
-                let url = CoTaskMemPWSTR::from(REALTIME_URL);
-                let _ = nav.Navigate(*url.as_ref().as_pcwstr());
-                Ok(())
-            })),
-        )?;
-        Ok(())
-    }
+    });
+    let (wv, w) = hidden_webview(&h.context, &ucm);
+    // No sounds and no web notifications from Instagram's page: Lumen shows its own.
+    wv.set_is_muted(true);
+    wv.connect_permission_request(|_, r: &PermissionRequest| {
+        r.deny();
+        true
+    });
+    wv.load_uri(REALTIME_URL);
+    h.realtime = Some((wv, w));
 }
 
 fn exec(h: &mut Host, id: u64, script: &str) {
-    let js = CoTaskMemPWSTR::from(script);
-    let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
-    if let Err(e) = unsafe { h.webview.ExecuteScript(*js.as_ref().as_pcwstr(), &handler) } {
-        if let Some(reply) = h.pending.remove(&id) {
-            let _ = reply.send(Err(format!("ExecuteScript: {e}")));
+    // The reply comes back through the bridge; a script that couldn't even run fails the request.
+    h.webview.evaluate_javascript(&format!("{script}void 0"), None, None, gio::Cancellable::NONE, move |r| {
+        if let Err(e) = r {
+            with_host(|h| {
+                if let Some(reply) = h.pending.remove(&id) {
+                    let _ = reply.send(Err(format!("script: {e}")));
+                }
+            });
         }
-    }
+    });
 }
 
 fn fail_all(h: &mut Host, why: &str) {
@@ -762,58 +568,22 @@ fn navigate_idle_on(h: &mut Host) {
 
 fn navigate(h: &mut Host, url: &str) {
     h.navigating = true;
-    let url = CoTaskMemPWSTR::from(url);
-    unsafe {
-        let _ = h.webview.Navigate(*url.as_ref().as_pcwstr());
-    }
+    h.webview.load_uri(url);
 }
 
 fn show_login(h: &mut Host) {
     h.logging_in = true;
     h.ready = false;
-    slim(h, false);
-    unsafe {
-        let (w, hgt) = LOGIN_SIZE;
-        let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
-        let y = (GetSystemMetrics(SM_CYSCREEN) - hgt) / 2;
-        let _ = SetWindowPos(h.hwnd, None, x, y, w, hgt, SWP_NOZORDER);
-        let _ = ShowWindow(h.hwnd, SW_SHOWNORMAL);
-        let _ = h.controller.SetIsVisible(true);
-    }
-    fit(h);
+    h.window.resize(LOGIN_SIZE.0, LOGIN_SIZE.1);
+    h.window.show_all();
+    h.window.present();
     navigate(h, LOGIN_URL);
     (h.on_event)(Event::LoginShown);
 }
 
-fn hide(h: &mut Host) {
-    unsafe {
-        let _ = h.controller.SetIsVisible(false);
-        let _ = ShowWindow(h.hwnd, SW_HIDE);
-    }
-}
-
-fn fit(h: &mut Host) {
-    let mut r = RECT::default();
-    unsafe {
-        if GetClientRect(h.hwnd, &mut r).is_ok() {
-            let _ = h.controller.SetBounds(r);
-        }
-    }
-}
-
-/// Ask WebView2 to keep its working set low while nothing is on screen (WebView2 1.0.2210+).
-fn slim(h: &mut Host, low: bool) {
-    if let Ok(wv) = h.webview.cast::<ICoreWebView2_19>() {
-        let level = if low { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW } else { COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL };
-        unsafe {
-            let _ = wv.SetMemoryUsageTargetLevel(level);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::parse_response;
+    use super::*;
 
     #[test]
     fn bridge_responses_split_once() {
@@ -824,5 +594,18 @@ mod tests {
         for bad in ["R 7 200", "X 7 200\n{}", "R x 200\n{}", "R 7\n{}", "R 7 200 1\n{}", "{\"type\":\"ready\"}"] {
             assert_eq!(parse_response(bad.into()), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn posted_messages_keep_their_kind() {
+        assert_eq!(parse_posted("SR 1 200\nok"), Some(Posted::Text("R 1 200\nok".into())));
+        assert_eq!(parse_posted(r#"J{"type":"ready","user":null}"#), Some(Posted::Json(serde_json::json!({"type":"ready","user":null}))));
+        assert_eq!(parse_posted("J{broken"), None);
+        assert_eq!(parse_posted("Xwhatever"), None);
+    }
+
+    #[test]
+    fn shim_wraps_both_kinds() {
+        assert!(SHIM_JS.contains("\"S\" + m") && SHIM_JS.contains("\"J\" + JSON.stringify(m)"));
     }
 }

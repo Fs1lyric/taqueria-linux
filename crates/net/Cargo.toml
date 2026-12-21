@@ -11,7 +11,9 @@ sha2 = "0.10"
 # D-Bus for notifications, the tray and the desktop's colour scheme.
 gtk = "0.18"
 glib = "0.18"
+gio = "0.18"
 webkit2gtk = { version = "2.0", features = ["v2_40"] }
+javascriptcore-rs = "1"
 cairo-rs = "0.18"
 pango = "0.18"
 pangocairo = "0.18"

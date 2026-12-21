@@ -56,7 +56,7 @@ pub fn check() -> Result<Option<Release>, String> {
     Ok(parse_latest(&v).filter(|r| newer(&r.version, env!("CARGO_PKG_VERSION"))))
 }
 
-/// Download the release's setup into `%LOCALAPPDATA%\Lumen\updates` and verify it. Blocking.
+/// Download the release's setup into the data folder's `updates` and verify it. Blocking.
 /// shortcut: holds the whole download in memory (~32 MB, briefly), stream to disk if it grows.
 pub fn download(r: &Release) -> Result<PathBuf, String> {
     let bytes = crate::cdn::get_github(&r.url, MAX_SETUP)?;

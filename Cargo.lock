@@ -4779,11 +4779,14 @@ name = "net"
 version = "0.3.3"
 dependencies = [
  "cairo-rs",
+ "gio",
  "glib 0.18.5",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",
  "gtk",
+ "image",
+ "javascriptcore-rs",
  "ksni",
  "libc",
  "pango",
