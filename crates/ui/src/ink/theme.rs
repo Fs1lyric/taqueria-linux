@@ -219,6 +219,11 @@ pub fn contrast(a: Hsla, b: Hsla) -> f32 {
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
+/// Tertiary text strength at the lowest contrast setting: the least that still reads at 4.5:1 on
+/// every base (light needs more, its surfaces are brighter than dark ones are dark).
+const TEXT3_DARK: f32 = 0.50;
+const TEXT3_LIGHT: f32 = 0.62;
+
 impl Ink {
     pub fn build(s: Spec) -> Ink {
         let (bh, bc) = s.base.tint();
@@ -265,7 +270,7 @@ impl Ink {
             scrim_viewer: Hsla { a: 0.94, ..window },
             text,
             text2: text.opacity(0.56 + 0.16 * k),
-            text3: text.opacity(0.42 + 0.14 * k),
+            text3: text.opacity(if dark { TEXT3_DARK } else { TEXT3_LIGHT } + 0.14 * k),
             text_off: text.opacity(0.28),
             accent,
             accent_hover: oklch(if dark { 0.75 } else { 0.50 }, ac, ah, 1.),
