@@ -19,8 +19,12 @@ fn main() {
                     Ok(v) => {
                         let s = v.to_string();
                         println!("raw tray: {} bytes; top keys: {:?}", s.len(), v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()));
-                        println!("shape: {}", s.chars().take(600).collect::<String>());
+                        // println!("shape: {}", s.chars().take(600).collect::<String>());
                         println!("parsed notes: {}", api::parse_notes_tray(&v).len());
+                        let mut kinds: Vec<String> = s.split("\"inbox_tray_item_type\":\"").skip(1).filter_map(|x| x.split('"').next().map(str::to_owned)).collect();
+                        kinds.sort();
+                        kinds.dedup();
+                        println!("item types: {kinds:?}; mentions instant: {}", s.to_lowercase().contains("instant"));
                     }
                     Err(e) => println!("tray error: {e}"),
                 }
