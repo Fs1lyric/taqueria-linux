@@ -14,6 +14,10 @@ fn rc_exe() -> Option<PathBuf> {
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // The icon resource is a Windows thing; Linux gets it from the .desktop file.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
     println!("cargo:rerun-if-changed=../../assets/brand/taqueria.ico");
     let Some(rc) = rc_exe() else {
         println!("cargo:warning=rc.exe not found; building without the taqueria icon");

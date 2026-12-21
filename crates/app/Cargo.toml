@@ -3,6 +3,10 @@ name = "app"
 edition.workspace = true
 version.workspace = true
 
+[[bin]]
+name = "taqueria"
+path = "src/main.rs"
+
 [features]
 # Made-up people and chats for recording videos (`--demo`). Never in public releases: build with
 # `--features demo` locally only.
@@ -17,3 +21,5 @@ net = { path = "../net" }
 serde_json = "1"
 smallvec = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff"] }
+# gpui-kit only exposes X11; this turns on GPUI's Wayland backend too (Hyprland runs it natively).
+gpui-pre-platform = { version = "=0.3.15", default-features = false, features = ["wayland", "x11"] }
