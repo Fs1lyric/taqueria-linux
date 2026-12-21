@@ -28,6 +28,8 @@ pub const OPERATIONS: &[&str] = &[
     "IGDirectStoryShareReplyMutation",
     "IGDirectTextSendMutation",
     "IGDInboxTrayQuery",
+    "PolarisNotesMusicSearchQuery",
+    "usePolarisCreateInboxTrayItemSubmitMutation",
     "IGDThreadListOffMsysPaginationQuery",
     "IGDMessageListOffMsysQuery",
     "IGDThreadDetailQuery",

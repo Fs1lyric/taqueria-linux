@@ -54,6 +54,14 @@ pub trait DataSource: Send + Sync + 'static {
     /// Join or decline the incoming call.
     fn call_answer(&self, _join: bool) {}
     /// Post your note (replacing the current one) / delete it.
+    /// Songs for a note, from the composer's search box.
+    fn search_songs(&self, _query: &str) -> Vec<NoteSong> {
+        Vec::new()
+    }
+    /// Post a note with a song picked from the last `search_songs`.
+    fn post_music_note(&self, _text: &str, _song: &NoteSong) -> Result<(), String> {
+        Err("Music notes need a live account".into())
+    }
     fn post_note(&self, _text: &str) -> Result<(), String> {
         Ok(())
     }
@@ -309,6 +317,17 @@ pub trait DataSource: Send + Sync + 'static {
     fn reconnect(&self) {}
     /// The logged-out banner's "Log in": Instagram's own login window.
     fn log_in(&self) {}
+}
+
+/// A song in the note composer's search results.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteSong {
+    /// Its place in the last search's results.
+    pub key: usize,
+    pub title: String,
+    pub artist: String,
+    pub preview_url: String,
+    pub explicit: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

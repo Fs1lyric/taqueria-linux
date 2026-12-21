@@ -52,14 +52,13 @@ Title bars (`crates/app/src/chrome.rs`), close to tray (`main.rs`: `open_main_wi
 
 Builds and tests run in CI, or headless on this PC. Never launch the GUI on the live screen.
 
-## Next (asked for 2026-12-21)
+## Done 2026-12-21 (after the hand-off)
 
-1. **Songs on notes.** Posting is text only (`api.rs` `create_note`: `note_style=0&text=`). Music notes
-   already play (tray and popup). Needed: find what instagram.com sends when you add music to a note
-   (music search + the create call's music fields), then a song picker in the note composer.
-2. **Mutual followers on profiles.** Never built. The profile query returns only
-   `data.user.mutual_followers_count` (checked with `examples/mutuals_probe.rs`); names and avatars for
-   "Followed by a, b + N more" need the query Instagram's profile header uses. Show the count first.
-3. Group chat pictures were reported blank; check after the post-login reload fix.
+- Songs on notes: "Add music" in your note popup searches Instagram's music (`PolarisNotesMusicSearchQuery`),
+  picks a track (its 30 s preview plays) and posts with `usePolarisCreateInboxTrayItemSubmitMutation`
+  (note_style 1, music_note_create_info, the clip starts at Instagram's first highlight). Posting a music
+  note was not tried live (it would post on the user's account); text notes still use the REST call.
+- Mutual followers: "Followed by a, b + N more" under the bio, from `/api/v1/friendships/{id}/mutual_followers/`.
+- Group chat pictures were reported blank; check after the post-login reload fix.
 
-Speed tools: `examples/timing_probe.rs` (set TOKENS_PATH to test the saved home page), `notes_probe.rs`.
+Probes: `examples/timing_probe.rs` (TOKENS_PATH tests the saved home page), `notes_probe.rs`, `mutuals_probe.rs`, `music_probe.rs`.

@@ -26,6 +26,9 @@ use crate::classic::{
     widgets::{photo, user_avatar},
 };
 
+/// Media key for the song preview in the note composer.
+const SONG_PREVIEW: &str = "note-song-preview";
+
 pub(crate) const INBOX_W: f32 = 397.;
 /// Drag limits for the DM list (Telegram-style splitter); the chat keeps at least `CHAT_MIN_W`.
 pub(crate) const INBOX_MIN_W: f32 = 280.;
@@ -460,6 +463,12 @@ pub struct MessagesView {
     pub(crate) note_open: Option<u64>,
     /// "Send message" box under someone's note.
     pub(crate) note_reply: Option<Entity<InputState>>,
+    /// Your new note's song, picked in the popup's music search.
+    note_song: Option<crate::data::NoteSong>,
+    /// The music search box while it's open, its results, and the newest search's number.
+    song_query: Option<Entity<InputState>>,
+    song_results: Vec<crate::data::NoteSong>,
+    song_gen: u64,
     /// Note popup open / close (scrim fade, card spring).
     pub(crate) note_anim: Animated<f32>,
     /// The popup is animating out (dropped once it's gone).
@@ -769,6 +778,10 @@ impl MessagesView {
             recording: None,
             note_open: None,
             note_reply: None,
+            note_song: None,
+            song_query: None,
+            song_results: Vec::new(),
+            song_gen: 0,
             note_anim: Animated::fade(0.0, Spring::SMOOTH),
             note_closing: false,
             live,
@@ -1346,6 +1359,9 @@ impl MessagesView {
         self._subs.push(sub);
         input.update(cx, |i, cx| i.focus(window, cx));
         self.note_reply = Some(input);
+        self.note_song = None;
+        self.song_query = None;
+        self.song_results.clear();
         // Yours too (id 0): a music note plays its song.
         if let Some(url) = self.note_of(id).and_then(|n| n.2) {
             crate::classic::media::toggle_audio(cx, &format!("note-{id}"), &url);
@@ -1358,6 +1374,7 @@ impl MessagesView {
         if let Some(id) = self.note_open {
             crate::classic::media::stop_if(cx, &format!("note-{id}"));
         }
+        crate::classic::media::stop_if(cx, SONG_PREVIEW);
         // Everything stays until the card has faded out.
         self.note_closing = true;
         // Out faster than in, and done once it's nearly gone rather than fully settled.
@@ -1378,17 +1395,79 @@ impl MessagesView {
     }
 
     /// Share `text` as your note (shown at once; put back with a toast if Instagram refuses).
+    /// Open the note popup's music search; it searches as you type (Instagram's suggestions when empty).
+    pub(crate) fn open_song_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search music"));
+        let sub = cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let q = input.read(cx).value().trim().to_string();
+                this.search_songs(q, cx);
+            }
+        });
+        self._subs.push(sub);
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.song_query = Some(input);
+        self.search_songs(String::new(), cx);
+        cx.notify();
+    }
+
+    fn search_songs(&mut self, query: String, cx: &mut Context<Self>) {
+        self.song_gen += 1;
+        let generation = self.song_gen;
+        let data = cx.global::<Data>().0.clone();
+        cx.spawn(async move |this, cx| {
+            // Typing fast sends one search, not one per key.
+            cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+            if this.update(cx, |v, _| v.song_gen != generation).unwrap_or(true) {
+                return;
+            }
+            let songs = cx.background_spawn(async move { data.search_songs(&query) }).await;
+            this.update(cx, |v, cx| {
+                if v.song_gen == generation && v.song_query.is_some() {
+                    v.song_results = songs;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Pick a song for your note: the search closes and its 30 s preview plays.
+    fn pick_song(&mut self, song: crate::data::NoteSong, cx: &mut Context<Self>) {
+        self.song_query = None;
+        self.song_results.clear();
+        if !song.preview_url.is_empty() {
+            crate::classic::media::toggle_audio(cx, SONG_PREVIEW, &song.preview_url);
+        }
+        self.note_song = Some(song);
+        cx.notify();
+    }
+
     pub(crate) fn post_note(&mut self, text: String, cx: &mut Context<Self>) {
         let text: String = text.trim().chars().take(60).collect();
-        if text.is_empty() {
+        let song = self.note_song.take();
+        if text.is_empty() && song.is_none() {
             return;
         }
-        let before = self.my_note.replace(text.clone());
-        self.my_note_audio = None;
+        // Shown like Instagram's own music notes: the text, then "♫ title · artist".
+        let shown = match &song {
+            Some(s) if text.is_empty() => format!("\u{266B} {} · {}", s.title, s.artist),
+            Some(s) => format!("{text}\n\u{266B} {} · {}", s.title, s.artist),
+            None => text.clone(),
+        };
+        let before = self.my_note.replace(shown);
+        self.my_note_audio = song.as_ref().map(|s| s.preview_url.clone()).filter(|u| !u.is_empty());
         self.close_note(cx);
         let data = cx.global::<Data>().0.clone();
         cx.spawn(async move |this, cx| {
-            let res = cx.background_spawn(async move { data.post_note(&text) }).await;
+            let res = cx.background_spawn(async move {
+                match &song {
+                    Some(s) => data.post_music_note(&text, s),
+                    None => data.post_note(&text),
+                }
+            })
+            .await;
             this.update(cx, |v, cx| match res {
                 Ok(()) => crate::classic::shell::toast(cx, "Note shared", "", 0),
                 Err(e) => {
@@ -1451,6 +1530,68 @@ impl MessagesView {
     }
 
     /// The note popup: bubble over a big avatar, then reply (theirs) or note actions (yours).
+    /// The music row under your note's text box: the search with its results, the picked song, or "Add music".
+    fn song_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme(cx).clone();
+        if let Some(input) = &self.song_query {
+            let rows = self.song_results.iter().take(6).cloned().map(|song| {
+                let label = if song.explicit { format!("{} \u{1F174}", song.title) } else { song.title.clone() };
+                div()
+                    .id(ElementId::NamedInteger("note-song".into(), song.key as u64))
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(radius::MD)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(t.overlay_hover))
+                    .flex()
+                    .flex_col()
+                    .child(div().type_style(Type::BodyStrong).text_color(t.text).truncate().child(label))
+                    .child(div().type_style(Type::Caption).text_color(t.text_secondary).truncate().child(song.artist.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_song(song.clone(), cx)))
+            });
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().w_full().h(px(40.)).px_4().rounded(radius::FULL).border_1().border_color(t.border_subtle).flex().items_center().type_style(Type::Body).child(Input::new(input)))
+                .child(div().id("note-songs").w_full().max_h(px(260.)).overflow_y_scroll().flex().flex_col().children(rows))
+                .into_any_element();
+        }
+        match &self.note_song {
+            Some(song) => div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().flex_1().min_w_0().type_style(Type::Callout).text_color(t.text).truncate().child(format!("\u{266B} {} · {}", song.title, song.artist)))
+                .child(
+                    div()
+                        .id("note-song-remove")
+                        .cursor_pointer()
+                        .type_style(Type::Callout)
+                        .text_color(t.text_secondary)
+                        .child("Remove")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            crate::classic::media::stop_if(cx, SONG_PREVIEW);
+                            this.note_song = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+            None => div()
+                .id("note-add-song")
+                .cursor_pointer()
+                .type_style(Type::BodyStrong)
+                .text_color(t.text)
+                .child("\u{266B} Add music")
+                .on_click(cx.listener(|this, _, window, cx| this.open_song_search(window, cx)))
+                .into_any_element(),
+        }
+    }
+
     pub(crate) fn note_popup(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let id = self.note_open?;
         let t = theme(cx).clone();
@@ -1512,6 +1653,7 @@ impl MessagesView {
                 .when_some(self.note_reply.clone(), |d, input| {
                     d.child(div().w_full().h(px(44.)).px_4().rounded(radius::FULL).border_1().border_color(t.border_subtle).flex().items_center().type_style(Type::Body).child(Input::new(&input)))
                 })
+                .child(self.song_row(cx))
                 .child(
                     Pressable::new("note-new")
                         .radius(radius::LG)

@@ -30,6 +30,10 @@ pub const PROFILE_POSTS: Op = ("PolarisProfilePostsQuery", "29193435673644836", 
 pub const NOTE: Op = ("PolarisProfileNoteBubbleQuery", "29225111580494134", false);
 /// Everyone's notes above the inbox (`xdt_get_inbox_tray_items`, aliased `response`).
 pub const INBOX_TRAY: Op = ("IGDInboxTrayQuery", "29231580869776032", false);
+/// Song search in the note composer (`params: {browse_session_id, product: "music_notes", q}`).
+pub const NOTES_MUSIC_SEARCH: Op = ("PolarisNotesMusicSearchQuery", "29278606831779411", false);
+/// Post a note, text or music (`input: {additional_params: {note_create_params}, audience, inbox_tray_item_type}`).
+pub const CREATE_NOTE: Op = ("usePolarisCreateInboxTrayItemSubmitMutation", "29178303421838503", false);
 pub const COMMENT_LIKE: Op = ("usePolarisCommentLikeMutation", "25746541371686622", false);
 pub const COMMENT_UNLIKE: Op = ("usePolarisCommentUnlikeMutation", "26466515576331833", false);
 pub const COMMENT_DELETE: Op = ("PolarisCommentActionsDeleteMutation", "28973546118903529", false);
@@ -1325,6 +1329,21 @@ impl Client {
         Ok(parse_note(&v).map(|text| (text, parse_note_audio(&v))))
     }
 
+    /// Search songs for a note; `browse_session` is one id per composer opening.
+    pub fn search_music(&self, query: &str, browse_session: &str) -> Result<(String, Vec<Track>), String> {
+        let v = self.call(NOTES_MUSIC_SEARCH, &json!({ "params": { "browse_session_id": browse_session, "product": "music_notes", "q": query } }))?;
+        Ok(parse_music_search(&v))
+    }
+
+    /// Post a note with a song (replaces your current one).
+    pub fn create_music_note(&self, text: &str, track: &Track, alacorn_session: &str, browse_session: &str) -> Result<(), String> {
+        let v = self.call(CREATE_NOTE, &note_vars(text, Some((track, alacorn_session, browse_session))))?;
+        if v["data"]["xdt_create_inbox_tray_item"]["inbox_tray_item"].is_null() {
+            return Err("Instagram didn't share the note".into());
+        }
+        Ok(())
+    }
+
     /// Post a text note (replaces your current one), shared with followers you follow back.
     pub fn create_note(&self, text: &str) -> Result<(), String> {
         self.rest_post("/api/v1/notes/create_note/", format!("note_style=0&audience=0&text={}", url_component(text))).map(drop)
@@ -1705,6 +1724,75 @@ fn comment_gif(n: &Value) -> Option<(String, u32, u32)> {
 /// Replies under a comment (`/api/v1/media/{id}/comments/{pk}/child_comments/` → `child_comments`).
 pub fn parse_replies(v: &Value) -> Vec<Comment> {
     v["child_comments"].as_array().into_iter().flatten().map(comment_node).collect()
+}
+
+/// A song you can put on a note.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Track {
+    pub title: String,
+    pub artist: String,
+    pub audio_asset_id: String,
+    pub audio_cluster_id: String,
+    pub cover_url: String,
+    pub duration_ms: u64,
+    /// Where the note's 30 s clip starts: Instagram's first highlight.
+    pub start_ms: u64,
+    pub preview_url: String,
+    pub explicit: bool,
+}
+
+/// A note's song clip length, as Instagram's composer picks it.
+const NOTE_CLIP_MS: u64 = 30_000;
+
+/// `xfb_ig_audio_search`: the search session id (sent back when posting) and the songs.
+pub fn parse_music_search(v: &Value) -> (String, Vec<Track>) {
+    let root = &v["data"]["xfb_ig_audio_search"];
+    let tracks = root["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            let t = &i["track"];
+            let track = Track {
+                title: s(&t["title"]),
+                artist: s(&t["display_artist"]),
+                audio_asset_id: s(&t["audio_asset_id"]),
+                audio_cluster_id: s(&t["audio_cluster_id"]),
+                cover_url: s(&t["cover_artwork_uri"]),
+                duration_ms: t["duration_in_ms"].as_u64().unwrap_or(0),
+                start_ms: t["highlight_start_times_in_ms"][0].as_u64().unwrap_or(0),
+                preview_url: s(&t["web_30s_preview_download_url"]),
+                explicit: t["is_explicit"].as_bool().unwrap_or(false),
+            };
+            (!track.audio_asset_id.is_empty() && !track.audio_cluster_id.is_empty()).then_some(track)
+        })
+        .collect();
+    (s(&root["alacorn_session_id"]), tracks)
+}
+
+/// The note mutation's variables, as instagram.com's composer sends them; `music` is the song with
+/// the search's alacorn and browse session ids.
+pub fn note_vars(text: &str, music: Option<(&Track, &str, &str)>) -> Value {
+    let info = music.map(|(t, alacorn, browse)| {
+        let clip = if t.duration_ms > 0 { NOTE_CLIP_MS.min(t.duration_ms.saturating_sub(t.start_ms).max(1)) } else { NOTE_CLIP_MS };
+        json!({ "music_note_create_info": {
+            "alacorn_session_id": alacorn,
+            "audio_asset_id": t.audio_asset_id,
+            "audio_cluster_id": t.audio_cluster_id,
+            "browse_session_id": browse,
+            "duration": clip,
+            "start_time": t.start_ms,
+        }})
+    });
+    json!({ "input": {
+        "additional_params": { "note_create_params": {
+            "note_create_info": info,
+            "note_style": if music.is_some() { 1 } else { 0 },
+            "text": text,
+        }},
+        "audience": 0,
+        "inbox_tray_item_type": "note",
+    }})
 }
 
 pub fn parse_profile(v: &Value) -> Option<Profile> {
@@ -2487,6 +2575,28 @@ mod tests {
         let v = json!([{"layout_content": {"fill_items": [{"media": m("a")}, {"media": m("b")}], "one_by_two_item": {"clips": {"items": [{"media": m("a")}]}}}}]);
         let ids: Vec<String> = collect_media(&v).into_iter().map(|p| p.id).collect();
         assert_eq!(ids, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn music_search_parses_and_note_vars_carry_the_track() {
+        let v = json!({"data":{"xfb_ig_audio_search":{"alacorn_session_id":"al-1","items":[
+            {"metadata":{},"track":{"audio_asset_id":"11","audio_cluster_id":"22","cover_artwork_uri":"c","display_artist":"Daft Punk","duration_in_ms":240000,"highlight_start_times_in_ms":[45000,90000],"id":"t","is_explicit":false,"title":"One More Time","web_30s_preview_download_url":"p"}},
+            {"metadata":{},"track":{"title":"no ids"}}]}}});
+        let (session, tracks) = parse_music_search(&v);
+        assert_eq!(session, "al-1");
+        assert_eq!(tracks.len(), 1);
+        let t = &tracks[0];
+        assert_eq!((t.title.as_str(), t.artist.as_str(), t.start_ms, t.duration_ms), ("One More Time", "Daft Punk", 45000, 240000));
+        let vars = note_vars("hi", Some((t, "al-1", "br-1")));
+        let info = &vars["input"]["additional_params"]["note_create_params"];
+        assert_eq!(info["note_style"], 1);
+        assert_eq!(info["note_create_info"]["music_note_create_info"]["audio_cluster_id"], "22");
+        assert_eq!(info["note_create_info"]["music_note_create_info"]["start_time"], 45000);
+        assert_eq!(info["note_create_info"]["music_note_create_info"]["duration"], 30000);
+        assert_eq!(vars["input"]["inbox_tray_item_type"], "note");
+        let plain = note_vars("hi", None);
+        assert_eq!(plain["input"]["additional_params"]["note_create_params"]["note_style"], 0);
+        assert!(plain["input"]["additional_params"]["note_create_params"]["note_create_info"].is_null());
     }
 
     #[test]

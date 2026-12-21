@@ -113,6 +113,7 @@ impl Registry {
 pub struct InstagramDataSource {
     client: Arc<Client>,
     reg: Mutex<Registry>,
+    songs: Mutex<SongSearch>,
 }
 
 impl InstagramDataSource {
@@ -120,7 +121,7 @@ impl InstagramDataSource {
         let mut reg = Registry::default();
         // Index 0 is always the viewer; the real username fills in once tokens load.
         reg.user("you", "You", "");
-        InstagramDataSource { client, reg: Mutex::new(reg) }
+        InstagramDataSource { client, reg: Mutex::new(reg), songs: Mutex::default() }
     }
 
     fn me(&self) {
@@ -808,6 +809,37 @@ impl DataSource for InstagramDataSource {
         self.client.create_note(text)
     }
 
+    fn search_songs(&self, query: &str) -> Vec<crate::data::NoteSong> {
+        let mut last = self.songs.lock().unwrap();
+        if last.browse.is_empty() {
+            last.browse = browse_session_id();
+        }
+        let browse = last.browse.clone();
+        drop(last);
+        let (alacorn, tracks) = self.client.search_music(query, &browse).unwrap_or_else(|e| {
+            eprintln!("[live] song search: {e}");
+            (String::new(), Vec::new())
+        });
+        let songs = tracks
+            .iter()
+            .enumerate()
+            .map(|(key, t)| crate::data::NoteSong { key, title: t.title.clone(), artist: t.artist.clone(), preview_url: t.preview_url.clone(), explicit: t.explicit })
+            .collect();
+        let mut last = self.songs.lock().unwrap();
+        last.alacorn = alacorn;
+        last.tracks = tracks;
+        songs
+    }
+
+    fn post_music_note(&self, text: &str, song: &crate::data::NoteSong) -> Result<(), String> {
+        let (track, alacorn, browse) = {
+            let last = self.songs.lock().unwrap();
+            let t = last.tracks.get(song.key).filter(|t| t.title == song.title).cloned().ok_or("That song is no longer in the results; search again.")?;
+            (t, last.alacorn.clone(), last.browse.clone())
+        };
+        self.client.create_music_note(text, &track, &alacorn, &browse)
+    }
+
     fn delete_note(&self) -> Result<(), String> {
         self.client.delete_my_note(&self.user_pk_of(0)?)
     }
@@ -1319,6 +1351,26 @@ fn save_cache(what: &str, v: &serde_json::Value) {
 
 fn load_cache(what: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(cache_path(&crate::settings::account(), what)?).ok()?).ok()
+}
+
+/// The note composer's last song search: Instagram wants its session ids back when posting.
+#[derive(Default)]
+struct SongSearch {
+    browse: String,
+    alacorn: String,
+    tracks: Vec<api::Track>,
+}
+
+/// A v4-shaped id for the composer's browse session (random enough for a session tag).
+fn browse_session_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let a = h.finish();
+    h.write_u64(a);
+    let b = h.finish();
+    let x = format!("{a:016x}{b:016x}");
+    format!("{}-{}-4{}-a{}-{}", &x[0..8], &x[8..12], &x[13..16], &x[17..20], &x[20..32])
 }
 
 /// Where an account's home page (its session tokens) is kept between launches.
