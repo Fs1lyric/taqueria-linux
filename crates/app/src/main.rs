@@ -3,6 +3,7 @@
 
 mod anim;
 mod budget;
+mod chrome;
 mod call;
 mod classic;
 mod data;
@@ -49,6 +50,10 @@ enum Ui {
 struct RootHandle(WeakEntity<Root>, gpui_kit::AnyWindowHandle);
 impl gpui_kit::Global for RootHandle {}
 
+/// Keeps Root alive while its window is closed to the tray, so its polling and notifications go on.
+struct KeptRoot(Entity<Root>);
+impl gpui_kit::Global for KeptRoot {}
+
 impl Root {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let me = cx.entity().downgrade();
@@ -64,6 +69,18 @@ impl Root {
             }
         };
         Self { ui: Self::build(choice, ask, window, cx) }
+    }
+
+    /// A new window for a Root kept from a closed one: rebuild the interface in it, since the old
+    /// one's subscriptions and handles belonged to the old window.
+    fn rehome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let me = cx.entity().downgrade();
+        cx.set_global(RootHandle(me, window.window_handle()));
+        let i = settings::interface().unwrap_or(Interface::New);
+        // Placeholder first, so the old interface is released before the new one exists.
+        self.ui = Ui::New(cx.new(|cx| ink::Shell::blank(cx)));
+        self.ui = Self::build(i, false, window, cx);
+        cx.notify();
     }
 
     fn build(i: Interface, ask: bool, window: &mut Window, cx: &mut Context<Self>) -> Ui {
@@ -235,7 +252,8 @@ fn start_tray(cx: &mut gpui_kit::App) {
         .await;
         for e in events {
             match e {
-                net::tray::TrayEvent::Open => net::tray::show_main_window(),
+                net::tray::TrayEvent::Open => cx.update(open_main_window),
+                net::tray::TrayEvent::Hide => cx.update(hide_main_window),
                 net::tray::TrayEvent::Go(target) => cx.update(|cx| nav::jump(cx, target)),
                 net::tray::TrayEvent::Quit => cx.update(|cx| {
                     for w in cx.windows() {
@@ -338,60 +356,106 @@ fn main() {
         ink::bind_keys(cx);
         ui::ink::theme::set_spec(settings::ink_spec(), false);
 
-        // Where you left it, if that spot is still on a connected screen; else centered.
-        let centered = Bounds::centered(None, size(px(1280.), px(840.)), cx);
-        let window_bounds = match settings::window_bounds() {
-            Some(([x, y, w, h], max)) => {
-                let b = Bounds::new(gpui_kit::point(px(x), px(y)), size(px(w), px(h)));
-                let visible = cx.displays().iter().any(|d| d.bounds().intersects(&b));
-                match (visible, max) {
-                    (true, true) => WindowBounds::Maximized(b),
-                    (true, false) => WindowBounds::Windowed(b),
-                    (false, _) => WindowBounds::Windowed(centered),
-                }
-            }
-            None => WindowBounds::Windowed(centered),
-        };
-        let options = WindowOptions {
-            window_bounds: Some(window_bounds),
-            window_min_size: Some(size(px(960.), px(620.))),
-            titlebar: Some(TitlebarOptions { title: Some(net::APP_NAME.into()), appears_transparent: true, traffic_light_position: None }),
-            window_background: WindowBackgroundAppearance::Opaque,
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, |window, cx| {
-            // Zoom you left Lumen at (Ctrl + / Ctrl -).
-            if let Some(z) = settings::zoom() {
-                ui::zoom::set_zoom(z);
-                window.set_rem_size(gpui_kit::px(16. * ui::zoom::zoom()));
-            }
-            let view = cx.new(|cx| Root::new(window, cx));
-            // Closing hides Lumen to the tray (it keeps notifying); Quit from the tray menu exits.
-            window.on_window_should_close(cx, |window, cx| {
-                save_bounds(window);
-                if settings::tray() {
-                    // Hidden in the tray: posts / reels / notes go quiet (calls aren't media, they keep going).
-                    media::pause(cx);
-                    net::tray::hide_main_window();
-                    false
-                } else {
-                    true
-                }
-            });
+        // Closing the window doesn't quit: with the tray on taqueria keeps running in it.
+        cx.set_quit_mode(gpui_kit::QuitMode::Explicit);
+        open_main_window(cx);
+        if let Some(w) = main_window(cx) {
             // Cold-start metric: time from process start to the first frame being scheduled.
-            window.on_next_frame(move |_, _| eprintln!("first frame after {:?}", started.elapsed()));
-            view
-        })
-        .expect("failed to open window");
+            let _ = w.update(cx, move |_, window, _| window.on_next_frame(move |_, _| eprintln!("first frame after {:?}", started.elapsed())));
+        }
         cx.activate(true);
         start_tray(cx);
-        // Started with Windows: stay in the tray until opened.
+        // Started at login: Root needs a window to be built, so open one and close it to the tray
+        // on its first frame.
         if std::env::args().any(|a| a == "--background") {
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
-                net::tray::hide_main_window();
-            })
-            .detach();
+            if let Some(w) = main_window(cx) {
+                let _ = w.update(cx, |_, window, _| window.on_next_frame(|_, cx| hide_main_window(cx)));
+            }
         }
     });
+}
+
+/// The main window, if it's open.
+fn main_window(cx: &App) -> Option<gpui_kit::AnyWindowHandle> {
+    let handle = cx.try_global::<RootHandle>()?.1;
+    cx.windows().into_iter().find(|w| *w == handle)
+}
+
+/// Show the main window: bring it forward if it's open, else open a new one over the kept Root.
+fn open_main_window(cx: &mut App) {
+    if let Some(w) = main_window(cx) {
+        let _ = w.update(cx, |_, window, _| window.activate_window());
+        return;
+    }
+    // Where you left it, if that spot is still on a connected screen; else centered.
+    let centered = Bounds::centered(None, size(px(1280.), px(840.)), cx);
+    let window_bounds = match settings::window_bounds() {
+        Some(([x, y, w, h], max)) => {
+            let b = Bounds::new(gpui_kit::point(px(x), px(y)), size(px(w), px(h)));
+            let visible = cx.displays().iter().any(|d| d.bounds().intersects(&b));
+            match (visible, max) {
+                (true, true) => WindowBounds::Maximized(b),
+                (true, false) => WindowBounds::Windowed(b),
+                (false, _) => WindowBounds::Windowed(centered),
+            }
+        }
+        None => WindowBounds::Windowed(centered),
+    };
+    let options = WindowOptions {
+        window_bounds: Some(window_bounds),
+        window_min_size: Some(size(px(960.), px(620.))),
+        titlebar: Some(TitlebarOptions { title: Some(net::APP_NAME.into()), appears_transparent: true, traffic_light_position: None }),
+        window_background: WindowBackgroundAppearance::Opaque,
+        app_id: Some("taqueria".into()),
+        ..Default::default()
+    };
+    let opened = gpui_kit::open_window(options, cx, |window, cx| {
+        // Zoom you left taqueria at (Ctrl + / Ctrl -).
+        if let Some(z) = settings::zoom() {
+            ui::zoom::set_zoom(z);
+            window.set_rem_size(gpui_kit::px(16. * ui::zoom::zoom()));
+        }
+        let view = match cx.try_global::<KeptRoot>().map(|k| k.0.clone()) {
+            Some(root) => {
+                root.update(cx, |r, cx| r.rehome(window, cx));
+                root
+            }
+            None => {
+                let root = cx.new(|cx| Root::new(window, cx));
+                cx.set_global(KeptRoot(root.clone()));
+                root
+            }
+        };
+        window.on_window_should_close(cx, close_main);
+        view
+    });
+    match opened {
+        Ok(_) => net::tray::set_main_window_visible(true),
+        Err(e) => eprintln!("[window] couldn't open: {e}"),
+    }
+}
+
+/// The main window is closing (its close button or the compositor). Returns whether it may close:
+/// with the tray on it closes to the tray and taqueria keeps running; with it off taqueria quits.
+pub fn close_main(window: &mut Window, cx: &mut App) -> bool {
+    save_bounds(window);
+    if settings::tray() {
+        // In the tray: posts / reels / notes go quiet (calls aren't media, they keep going).
+        media::pause(cx);
+        net::tray::set_main_window_visible(false);
+    } else {
+        cx.quit();
+    }
+    true
+}
+
+/// Close the main window to the tray (the tray menu, `--background`).
+fn hide_main_window(cx: &mut App) {
+    let Some(w) = main_window(cx) else { return };
+    let _ = w.update(cx, |_, window, cx| {
+        save_bounds(window);
+        media::pause(cx);
+        window.remove_window();
+    });
+    net::tray::set_main_window_visible(false);
 }
