@@ -340,6 +340,8 @@ pub struct Profile {
     pub is_verified: bool,
     /// You follow them.
     pub you_follow: bool,
+    /// People you follow who follow them ("Followed by a, b + 3 more").
+    pub mutual_count: u64,
 }
 
 /// A story highlight on a profile.
@@ -744,6 +746,14 @@ impl Client {
     /// One page of someone's followers (`followers`) or of who they follow, narrowed to `query`
     /// when it isn't empty (the web's `/api/v1/friendships/{id}/followers|following/`).
     /// Falls back to the first page of the GraphQL list if that endpoint fails.
+    /// The first few people you follow who follow `user_pk`, for "Followed by a, b + 3 more".
+    pub fn mutual_followers(&self, user_pk: &str) -> Result<Vec<UserRef>, String> {
+        if !user_pk.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("bad user id".into());
+        }
+        Ok(parse_follow_page(&self.rest_get(&format!("/api/v1/friendships/{user_pk}/mutual_followers/"))?).items)
+    }
+
     pub fn follow_page(&self, user_pk: &str, followers: bool, query: &str, max_id: Option<&str>) -> Result<Page<UserRef>, String> {
         if !user_pk.bytes().all(|b| b.is_ascii_digit()) {
             return Err("bad user id".into());
@@ -1716,6 +1726,7 @@ pub fn parse_profile(v: &Value) -> Option<Profile> {
         is_verified: u["is_verified"].as_bool().unwrap_or(false),
         you_follow: u["friendship_status"]["following"].as_bool().unwrap_or(false),
         requested: u["friendship_status"]["outgoing_request"].as_bool().unwrap_or(false),
+        mutual_count: n(&u["mutual_followers_count"]),
     })
 }
 
@@ -2476,6 +2487,14 @@ mod tests {
         let v = json!([{"layout_content": {"fill_items": [{"media": m("a")}, {"media": m("b")}], "one_by_two_item": {"clips": {"items": [{"media": m("a")}]}}}}]);
         let ids: Vec<String> = collect_media(&v).into_iter().map(|p| p.id).collect();
         assert_eq!(ids, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn profile_has_mutual_count_and_mutuals_parse() {
+        let v = json!({"data":{"user":{"pk":"7","username":"a","mutual_followers_count":5}}});
+        assert_eq!(parse_profile(&v).unwrap().mutual_count, 5);
+        let m = json!({"users":[{"pk":"1","username":"x","full_name":"X","profile_pic_url":"p"},{"pk":"2","username":"y","full_name":"","profile_pic_url":"q"}],"big_list":false});
+        assert_eq!(parse_follow_page(&m).items.iter().map(|u| u.username.as_str()).collect::<Vec<_>>(), ["x", "y"]);
     }
 
     #[test]

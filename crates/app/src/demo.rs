@@ -203,6 +203,8 @@ impl DataSource for DemoSource {
         let own = user == 0;
         let grid: Vec<Post> = self.feed().into_iter().filter(|p| own || p.user == user).map(|p| Post { user, ..p }).collect();
         Some(ProfileData {
+            mutuals: Vec::new(),
+            mutual_count: 0,
             bio: if own { "rust · native desktop apps · building taqueria".into() } else { CAPTIONS[user as usize % CAPTIONS.len()].into() },
             posts: grid.len() as u64,
             followers: if own { 1_284 } else { 300 + user * 211 },

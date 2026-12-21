@@ -33,8 +33,21 @@ fn main() {
         if let Event::Ready { user_id: Some(me) } = event {
             let c = api::Client::new(net.clone());
             let tray = c.call(api::INBOX_TRAY, &serde_json::json!({})).unwrap_or_default();
-            let ids: Vec<String> = tray.to_string().split("\"author_id\":\"").skip(1).filter_map(|s| s.split('"').next().map(str::to_owned)).filter(|id| *id != me).take(3).collect();
+            let ids: Vec<String> = tray.to_string().split("\"author_id\":\"").skip(1).filter_map(|s| s.split('"').next().map(str::to_owned)).filter(|id| *id != me).take(1).collect();
             for id in ids {
+                for path in [format!("/api/v1/users/{id}/info/"), format!("/api/v1/friendships/{id}/mutual_followers/")] {
+                    match net.api_get(&path).recv() {
+                        Ok(Ok(r)) => {
+                            let v: Value = serde_json::from_str(&r.body).unwrap_or_default();
+                            let mut out = Vec::new();
+                            walk(&v, "", &mut out);
+                            let keys = v.as_object().map(|o| o.keys().take(8).cloned().collect::<Vec<_>>());
+                            println!("{} -> {} ; {} mutual keys; top {:?}", path.replace(&id, "ID"), r.status, out.len(), keys);
+                            out.iter().take(8).for_each(|l| println!("  {l}"));
+                        }
+                        other => println!("{path}: {:?}", other.map(|r| r.map(|r| r.status))),
+                    }
+                }
                 match c.profile_raw(&id) {
                     Ok(v) => {
                         let mut out = Vec::new();

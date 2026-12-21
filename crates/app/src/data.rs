@@ -605,6 +605,9 @@ pub struct CommentData {
 
 #[derive(Clone, Debug)]
 pub struct ProfileData {
+    /// "Followed by a, b + 3 more": up to three people you follow who follow them, and how many in all.
+    pub mutuals: Vec<u64>,
+    pub mutual_count: u64,
     pub bio: String,
     pub posts: u64,
     pub followers: u64,

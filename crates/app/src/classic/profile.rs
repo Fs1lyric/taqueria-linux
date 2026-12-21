@@ -771,6 +771,22 @@ impl RenderOnce for Profile {
                                                 .child("more")
                                                 .on_click(move |_, _, cx| update_state(me, cx, |s| s.bio_open = true)),
                                         )
+                                    })
+                                    .when_some(mutuals_line(&p.mutuals, p.mutual_count, cx), |d, line| {
+                                        let faces = p.mutuals.iter().map(|&id| crate::classic::data::user(cx, id).clone()).collect::<Vec<_>>();
+                                        d.child(
+                                            div()
+                                                .id("profile-mutuals")
+                                                .mt_2()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_2()
+                                                .cursor_pointer()
+                                                .when(!locked, |d| d.on_click(move |_, w, cx| open_list(me, true, w, cx)))
+                                                .child(div().flex().flex_row().children(faces.iter().enumerate().map(|(i, f)| div().when(i > 0, |d| d.ml(px(-6.))).child(user_avatar(f, 20., window, cx)))))
+                                                .child(div().type_style(Type::Caption).text_color(t.text_secondary).child(line)),
+                                        )
                                     }),
                             ),
                     ),
@@ -1133,4 +1149,33 @@ pub(crate) fn grid_skeleton(cols: usize, tile_w: f32, tile_h: f32, cx: &App) -> 
     let w = cols as f32 * tile_w + (cols - 1) as f32 * gap;
     let tiles = div().w(px(w)).flex().flex_row().flex_wrap().gap(px(gap)).children((0..cols * 3).map(|_| skeleton(cx).w(px(tile_w)).h(px(tile_h)).rounded(px(0.))));
     div().w_full().flex().justify_center().child(tiles).into_any_element()
+}
+
+/// Instagram's line under the bio: "Followed by a, b + 3 more" (names are usernames).
+fn mutuals_text(names: &[String], count: u64) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let shown = names.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
+    let rest = count.saturating_sub(names.len().min(2) as u64);
+    Some(if rest > 0 { format!("Followed by {shown} + {rest} more") } else { format!("Followed by {shown}") })
+}
+
+fn mutuals_line(ids: &[u64], count: u64, cx: &App) -> Option<String> {
+    let names: Vec<String> = ids.iter().map(|&id| crate::classic::data::user(cx, id).username.clone()).collect();
+    mutuals_text(&names, count)
+}
+
+#[cfg(test)]
+mod mutuals_tests {
+    use super::mutuals_text;
+
+    #[test]
+    fn followed_by_line() {
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(mutuals_text(&[], 4), None);
+        assert_eq!(mutuals_text(&n(&["a"]), 1).as_deref(), Some("Followed by a"));
+        assert_eq!(mutuals_text(&n(&["a", "b", "c"]), 3).as_deref(), Some("Followed by a, b + 1 more"));
+        assert_eq!(mutuals_text(&n(&["a", "b", "c"]), 12).as_deref(), Some("Followed by a, b + 10 more"));
+    }
 }

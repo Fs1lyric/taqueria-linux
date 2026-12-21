@@ -539,23 +539,37 @@ impl DataSource for InstagramDataSource {
             }
         }
         let locked = p.is_private && !p.you_follow && user != 0;
-        let (grid, grid_next) = if locked {
-            (Vec::new(), None)
-        } else {
-            match self.client.user_posts(&username, None) {
-                Ok(page) => (page.items.iter().filter_map(|x| self.post(x)).collect(), page.next_cursor),
-                Err(e) => {
-                    eprintln!("[live] posts: {e}");
-                    (Vec::new(), None)
+        // Posts, highlights and mutual followers load side by side.
+        let want_mutuals = user != 0 && p.mutual_count > 0;
+        let (posts, highlights, mutuals) = std::thread::scope(|s| {
+            let posts = s.spawn(|| if locked { Ok(api::Page { items: Vec::new(), next_cursor: None }) } else { self.client.user_posts(&username, None) });
+            let highlights = s.spawn(|| if locked { Vec::new() } else { self.client.highlights(&pk).unwrap_or_default() });
+            let mutuals = s.spawn(|| {
+                if !want_mutuals {
+                    return Vec::new();
                 }
+                self.client.mutual_followers(&pk).unwrap_or_else(|e| {
+                    eprintln!("[live] mutuals: {e}");
+                    Vec::new()
+                })
+            });
+            (posts.join().unwrap_or_else(|_| Err("posts thread".into())), highlights.join().unwrap_or_default(), mutuals.join().unwrap_or_default())
+        });
+        let (grid, grid_next) = match posts {
+            Ok(page) => (page.items.iter().filter_map(|x| self.post(x)).collect(), page.next_cursor),
+            Err(e) => {
+                eprintln!("[live] posts: {e}");
+                (Vec::new(), None)
             }
         };
-        let highlights = if locked {
-            Vec::new()
-        } else {
-            self.client.highlights(&pk).unwrap_or_default().into_iter().map(|h| HighlightData { cover: url_seed(&h.cover_url), key: h.id, title: h.title }).collect()
+        let highlights = highlights.into_iter().map(|h| HighlightData { cover: url_seed(&h.cover_url), key: h.id, title: h.title }).collect();
+        let mutuals: Vec<u64> = {
+            let mut reg = self.reg.lock().unwrap();
+            mutuals.iter().take(3).map(|u| reg.user_ref(u)).collect()
         };
         Some(ProfileData {
+            mutual_count: p.mutual_count.max(mutuals.len() as u64),
+            mutuals,
             bio: p.biography,
             posts: p.posts,
             followers: p.followers,
