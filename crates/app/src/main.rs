@@ -191,6 +191,8 @@ fn start_live() -> live::InstagramDataSource {
         eprintln!("[net] {event:?}");
         if let net::Event::LoggedIn { .. } = event {
             net::health::logged_in();
+            // Views opened while signed out loaded empty; rebuild them now that there's a session.
+            RELOAD_AFTER_LOGIN.store(true, std::sync::atomic::Ordering::SeqCst);
         }
         // No session yet: Instagram's own login page, once.
         if event == (net::Event::Ready { user_id: None }) {
@@ -263,6 +265,29 @@ fn start_tray(cx: &mut gpui_kit::App) {
                 }),
             }
         }
+    })
+    .detach();
+}
+
+/// Set from the network thread when a sign-in lands; the UI thread rebuilds the views.
+static RELOAD_AFTER_LOGIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Watch for a finished sign-in and rebuild the interface in place, so the feed, notes and chats
+/// that loaded empty while signed out load again.
+fn reload_after_login(cx: &mut App) {
+    cx.spawn(async move |cx| loop {
+        cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+        if !RELOAD_AFTER_LOGIN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            continue;
+        }
+        let _ = cx.update(|cx| {
+            let Some(RootHandle(root, handle)) = cx.try_global::<RootHandle>().map(|h| RootHandle(h.0.clone(), h.1)) else { return };
+            let _ = handle.update(cx, |_, window, cx| {
+                if let Some(root) = root.upgrade() {
+                    root.update(cx, |r, cx| r.rehome(window, cx));
+                }
+            });
+        });
     })
     .detach();
 }
@@ -365,6 +390,7 @@ fn main() {
         }
         cx.activate(true);
         start_tray(cx);
+        reload_after_login(cx);
         // Started at login: Root needs a window to be built, so open one and close it to the tray
         // on its first frame.
         if std::env::args().any(|a| a == "--background") {
