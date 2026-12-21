@@ -1,10 +1,9 @@
-//! Lumen's own small settings (zoom, theme, sound...), in `%LOCALAPPDATA%\Lumen\settings.json`.
+//! Lumen's own small settings (zoom, theme, sound...), in `~/.local/share/taqueria/settings.json`.
 
 use std::path::PathBuf;
 
 fn path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("Lumen").join(if crate::demo::on() { "settings-demo.json" } else { "settings.json" })
+    net::data_dir().join(if crate::demo::on() { "settings-demo.json" } else { "settings.json" })
 }
 
 /// Parsed once, then served from memory (render paths read these); every write refreshes it.
@@ -224,7 +223,7 @@ pub fn set_onboard_step(step: Option<u8>) {
     write(&v);
 }
 
-/// Where the disk cache (images, last inbox) lives: `%LOCALAPPDATA%\Lumen\cache` unless moved.
+/// Where the disk cache (images, last inbox) lives: `~/.local/share/taqueria/cache` unless moved.
 pub fn cache_dir() -> PathBuf {
     read()["cache_dir"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(default_cache_dir)
 }

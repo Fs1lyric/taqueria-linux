@@ -272,8 +272,7 @@ fn resolve(urls: &[String]) -> HashMap<String, String> {
 }
 
 fn cache_path() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    base.join("Lumen").join("doc_ids.json")
+    crate::data_dir().join("doc_ids.json")
 }
 
 /// Bump when what `find_ids` extracts changes, so caches from older Lumen builds are redone.

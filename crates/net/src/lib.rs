@@ -188,10 +188,9 @@ impl Net {
         Net { tx, thread_id }
     }
 
-    /// Default profile folder: `%LOCALAPPDATA%\Lumen\WebView2`.
+    /// Default profile folder: `~/.local/share/taqueria/webview`.
     pub fn default_profile_dir() -> PathBuf {
-        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        base.join("Lumen").join("WebView2")
+        data_dir().join("webview")
     }
 
     /// Same-origin request to `path` (must start with `/`). Blocks only the caller of `recv()`.
@@ -277,6 +276,17 @@ impl Net {
     }
 }
 
+/// taqueria's own folder: `$XDG_DATA_HOME/taqueria`, else `~/.local/share/taqueria`.
+pub fn data_dir() -> PathBuf {
+    data_dir_from(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+}
+
+fn data_dir_from(xdg: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> PathBuf {
+    // The spec says a relative XDG_DATA_HOME is invalid and must be ignored.
+    let base = xdg.map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| home.map(|h| PathBuf::from(h).join(".local/share"))).unwrap_or_else(std::env::temp_dir);
+    base.join("taqueria")
+}
+
 /// Seconds to add to UTC for local wall-clock time (Windows time zone, DST included).
 pub fn local_utc_offset() -> i64 {
     use windows::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
@@ -326,6 +336,13 @@ pub(crate) fn fetch_script(id: u64, method: Method, path: &str, body: Option<&st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_dir_follows_xdg() {
+        assert_eq!(data_dir_from(Some("/x/data".into()), Some("/home/u".into())), PathBuf::from("/x/data/taqueria"));
+        assert_eq!(data_dir_from(None, Some("/home/u".into())), PathBuf::from("/home/u/.local/share/taqueria"));
+        assert_eq!(data_dir_from(Some("rel".into()), Some("/home/u".into())), PathBuf::from("/home/u/.local/share/taqueria"));
+    }
 
     #[test]
     fn base64_matches_the_standard() {

@@ -942,7 +942,7 @@ fn main() {
         }
         // Wait (up to 90 s) for the background doc-id resolver to cache this build's ids.
         "resolve-ids" => c.tokens().map(|_| {
-            let path = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("Lumen").join("doc_ids.json");
+            let path = net::data_dir().join("doc_ids.json");
             for _ in 0..90 {
                 if path.exists() {
                     break;

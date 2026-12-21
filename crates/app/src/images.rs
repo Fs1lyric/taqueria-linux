@@ -1,6 +1,6 @@
 //! Image cache: Instagram CDN photos, produced on workers at
 //! display size and LRU-evicted under a byte budget. CDN downloads are kept as encoded bytes, in
-//! memory and in `%LOCALAPPDATA%\Lumen\cache\images`, so a new display size or an evicted tile is a
+//! memory and in `~/.local/share/taqueria/cache/images`, so a new display size or an evicted tile is a
 //! re-decode, not a re-download, and a restart doesn't fetch the whole feed again.
 
 use std::{
