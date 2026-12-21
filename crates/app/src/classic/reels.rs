@@ -496,7 +496,7 @@ impl Render for ReelsView {
                                     .child(user_avatar(&u, 32., window, cx))
                                     .child(div().type_style(Type::BodyStrong).text_color(white).child(u.username.clone())),
                             )
-                            .when(!q.caption.is_empty(), |d| d.child(div().type_style(Type::Callout).text_color(white).line_clamp(2).child(q.caption.clone())))
+                            .when(!q.caption.is_empty(), |d| d.child(div().type_style(Type::Callout).text_color(white).w_full().line_clamp(2).child(caption_preview(&q.caption))))
                             .child(div().h(px(2.)).w_full().rounded(radius::FULL).bg(gpui_kit::hsla(0., 0., 1., 0.25)).child(div().h_full().w(gpui_kit::relative(if dur > 0 { pos as f32 / dur as f32 } else { 0. })).rounded(radius::FULL).bg(white))),
                     );
             }
@@ -697,4 +697,46 @@ fn comment_skeleton(cx: &gpui_kit::App) -> gpui_kit::Div {
         .gap_3()
         .child(ui::skeleton(cx).size(px(32.)).rounded(radius::FULL))
         .child(div().flex().flex_col().gap(px(6.)).pt(px(4.)).child(ui::skeleton(cx).w(px(120.)).h(px(10.))).child(ui::skeleton(cx).w(px(190.)).h(px(10.))))
+}
+
+/// The caption under a playing reel: its first line only, short, with keycap emoji (1️⃣) as "1."
+/// (they don't draw in plain text). The full caption is one click away on the post.
+fn caption_preview(caption: &str) -> String {
+    const MAX: usize = 90;
+    let line = caption.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{FE0F}' || c == '\u{20E3}' {
+            continue;
+        }
+        out.push(c);
+        // "1" + VS16 + keycap
+        if c.is_ascii_digit() && matches!(chars.peek(), Some('\u{FE0F}' | '\u{20E3}')) {
+            out.push('.');
+        }
+    }
+    let more = line != caption.trim() || out.chars().count() > MAX;
+    if out.chars().count() > MAX {
+        out = out.chars().take(MAX).collect::<String>().trim_end().to_owned();
+    }
+    if more {
+        out.push('…');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::caption_preview;
+
+    #[test]
+    fn preview_is_one_short_line() {
+        assert_eq!(caption_preview("Short one"), "Short one");
+        assert_eq!(caption_preview("The 6 models 👇\n\nComment BUILDER"), "The 6 models 👇…");
+        assert_eq!(caption_preview("\n\n1\u{FE0F}\u{20E3} Video generation"), "1. Video generation");
+        let long = "word ".repeat(40);
+        let p = caption_preview(&long);
+        assert!(p.ends_with('…') && p.chars().count() <= 91, "{p}");
+    }
 }
