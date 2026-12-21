@@ -1,0 +1,27 @@
+[Desktop Entry]
+Type=Application
+Name=taqueria
+GenericName=Instagram client
+Comment=Instagram on the desktop
+Exec=taqueria
+Icon=taqueria
+Terminal=false
+Categories=Network;InstantMessaging;
+StartupWMClass=taqueria
+Actions=home;messages;notifications;new-message;
+
+[Desktop Action home]
+Name=Home
+Exec=taqueria --go home
+
+[Desktop Action messages]
+Name=Messages
+Exec=taqueria --go messages
+
+[Desktop Action notifications]
+Name=Notifications
+Exec=taqueria --go notifications
+
+[Desktop Action new-message]
+Name=New message
+Exec=taqueria --go new-message
