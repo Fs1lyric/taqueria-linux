@@ -36,10 +36,8 @@ Title bars (`crates/app/src/chrome.rs`), close to tray (`main.rs`: `open_main_wi
 
 ## What's left
 
-1. `ui::ink::theme::tests::every_preset_reads` fails (text3 contrast, Dark + Graphite, contrast 0).
-   This is upstream's bug, not the port's: fix the Graphite dark text3 colour, not the test. CI is red until then.
-2. Check the CI screenshot artifact.
-3. Live test (the user): run `./install.sh`, sign in on Instagram's page. If the bridge never says `ready`,
+1. Check the CI screenshot artifact.
+2. Live test (the user): run `./install.sh`, sign in on Instagram's page. If the bridge never says `ready`,
    check that user scripts run on the plain-text `robots.txt` page and that `[net]` lines appear on stderr.
 
 ## Known gaps and risks
