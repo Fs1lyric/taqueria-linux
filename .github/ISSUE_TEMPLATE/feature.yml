@@ -1,0 +1,16 @@
+name: feature
+description: something taqueria should do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: what do u want
+      description: what u would use it for
+    validations:
+      required: true
+  - type: textarea
+    id: instagram
+    attributes:
+      label: how does instagram do it
+      description: if the phone app or website already has it

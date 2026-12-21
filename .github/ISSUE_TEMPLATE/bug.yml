@@ -1,0 +1,39 @@
+name: bug
+description: something doesnt work
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: taqueria version
+      description: windows settings, apps, installed apps shows it under taqueria. update first, it might be fixed already
+      placeholder: 0.2.16
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: windows version
+      placeholder: windows 11 24h2
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: what happened
+      description: n what u expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: how to make it happen again
+      placeholder: |
+        1. open messages
+        2. click a chat
+        3. ...
+  - type: textarea
+    id: extra
+    attributes:
+      label: screenshots or anything else
+      description: blur other peoples stuff

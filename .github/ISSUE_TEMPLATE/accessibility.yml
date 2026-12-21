@@ -1,0 +1,19 @@
+name: accessibility
+description: something blocks u from using taqueria
+labels: [accessibility]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: what were u trying to do
+    validations:
+      required: true
+  - type: input
+    id: setup
+    attributes:
+      label: what do u use
+      placeholder: narrator, keyboard only, high contrast, 150% zoom
+  - type: textarea
+    id: where
+    attributes:
+      label: where did it break

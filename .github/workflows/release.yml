@@ -1,0 +1,60 @@
+# push a tag like v0.2.16 (annotated, its message becomes the release notes) n this builds the
+# installer on github's machines, attests it n publishes the release. nothing built locally gets uploaded
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: tag matches Cargo.toml
+        run: grep -q "^version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+
+      # without rc.exe the build still passes but the exe loses its icon n task manager name
+      - name: windows sdk rc.exe is there
+        run: ls "/c/Program Files (x86)/Windows Kits/10/bin/"*/x64/rc.exe
+
+      - name: rust from rust-toolchain.toml
+        run: rustup show
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: build the app
+        run: cargo build --release --locked -p app
+
+      - name: build the installer
+        run: cargo build --release --locked -p setup
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: target/release/taqueria-setup.exe
+
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          sha=$(sha256sum target/release/taqueria-setup.exe | cut -d' ' -f1)
+          {
+            git tag -l --format='%(contents)' "$GITHUB_REF_NAME"
+            echo
+            echo "built by github actions from $GITHUB_SHA ([build log]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID))"
+            echo
+            echo "sha256 \`$sha\`"
+            echo
+            echo "check it urself: \`gh attestation verify taqueria-setup.exe --repo $GITHUB_REPOSITORY\`"
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" target/release/taqueria-setup.exe --title "taqueria ${GITHUB_REF_NAME#v}" --notes-file notes.md --latest
