@@ -1,0 +1,100 @@
+# Every push: run the tests, build a release binary (kept as an artifact) and take a screenshot
+# of the demo build under Xvfb. Tags (v*) also publish the binary as a release.
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  DEPS: >-
+    libwebkit2gtk-4.1-dev libgtk-3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+    gstreamer1.0-plugins-good gstreamer1.0-libav libxkbcommon-dev libxkbcommon-x11-dev
+    libwayland-dev libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
+    fonts-noto-color-emoji libssl-dev libdbus-1-dev pkg-config
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: system libraries
+        run: sudo apt-get update && sudo apt-get install -y $DEPS
+
+      - name: rust from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: tests
+        run: cargo test --workspace
+
+      - name: release build
+        run: cargo build --release -p app
+
+      - name: package
+        run: |
+          mkdir -p dist/taqueria/assets/brand
+          cp target/release/taqueria install.sh dist/taqueria/
+          cp -r packaging dist/taqueria/
+          cp assets/brand/logo.png dist/taqueria/assets/brand/
+          cp LICENSE* dist/taqueria/ 2>/dev/null || true
+          tar -C dist -czf taqueria-linux-x86_64.tar.gz taqueria
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: taqueria-linux-x86_64
+          path: taqueria-linux-x86_64.tar.gz
+
+      - name: publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" taqueria-linux-x86_64.tar.gz --title "$GITHUB_REF_NAME" --notes-from-tag
+
+  screenshot:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: system libraries
+        run: sudo apt-get update && sudo apt-get install -y $DEPS xvfb imagemagick mesa-vulkan-drivers dbus-x11
+
+      - name: rust from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: demo
+
+      - name: demo build
+        run: cargo build -p app --features demo
+
+      # Software Vulkan (lavapipe) on a virtual X server, X11 backend, made-up data (no network).
+      - name: screenshot
+        run: |
+          unset WAYLAND_DISPLAY
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          xvfb-run -s "-screen 0 1440x900x24" dbus-launch bash -c '
+            ./target/debug/taqueria --demo > app.log 2>&1 &
+            sleep 25
+            import -window root screenshot.png
+            kill %1 || true'
+          tail -40 app.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshot
+          path: |
+            screenshot.png
+            app.log
