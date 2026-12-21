@@ -1,80 +1,54 @@
 //! Color emoji as images. GPUI doesn't draw color font glyphs, so Lumen renders them itself with
-//! DirectWrite + Direct2D (color fonts on) from Windows' Segoe UI Emoji into a BGRA bitmap.
+//! Pango + cairo (color fonts on) from the system's emoji font (Noto Color Emoji) into a BGRA
+//! bitmap.
 
-use windows::{
-    Win32::{
-        Graphics::{
-            Direct2D::{
-                Common::{D2D_RECT_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT},
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT, D2D1CreateFactory, ID2D1Factory,
-            },
-            DirectWrite::{
-                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWriteCreateFactory, IDWriteFactory,
-            },
-            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
-            Imaging::{CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapCacheOnLoad},
-        },
-        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
-    },
-};
-use windows_core::w;
+use cairo::{Context, Format, ImageSurface};
 
-/// Windows' text and imaging factories, made once and reused for every emoji. Not thread-safe:
-/// keep one per thread.
-pub struct Renderer {
-    wic: IWICImagingFactory,
-    d2d: ID2D1Factory,
-    dw: IDWriteFactory,
-}
+const FONT: &str = "Noto Color Emoji";
+
+/// Kept for the app's API (one per thread). Pango and cairo need no shared factories, so it
+/// holds nothing.
+pub struct Renderer(());
 
 impl Renderer {
     pub fn new() -> Option<Renderer> {
-        crate::media::mta();
-        unsafe {
-            Some(Renderer {
-                wic: CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?,
-                d2d: D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?,
-                dw: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?,
-            })
-        }
+        Some(Renderer(()))
     }
 
-    /// `emoji` drawn in a `side × side` px square, BGRA premultiplied. `None` if the font has no glyph.
+    /// `emoji` drawn in a `side × side` px square, BGRA premultiplied. `None` if no font has a glyph.
     pub fn render(&self, emoji: &str, side: u32) -> Option<Vec<u8>> {
         let side = side.clamp(8, 256);
-        unsafe {
-            let bmp = self.wic.CreateBitmap(side, side, &GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad).ok()?;
-            let props = D2D1_RENDER_TARGET_PROPERTIES {
-                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                dpiX: 96.,
-                dpiY: 96.,
-                usage: D2D1_RENDER_TARGET_USAGE_NONE,
-                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-            };
-            let rt = self.d2d.CreateWicBitmapRenderTarget(&bmp, &props).ok()?;
-            let size = side as f32 * 0.78;
-            let fmt = self.dw.CreateTextFormat(w!("Segoe UI Emoji"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us")).ok()?;
-            fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER).ok()?;
-            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER).ok()?;
-            let brush = rt.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0., g: 0., b: 0., a: 1. }, None).ok()?;
-            let text: Vec<u16> = emoji.encode_utf16().collect();
-            rt.BeginDraw();
-            rt.Clear(Some(&D2D1_COLOR_F { r: 0., g: 0., b: 0., a: 0. }));
-            let rect = D2D_RECT_F { left: 0., top: 0., right: side as f32, bottom: side as f32 };
-            rt.DrawText(&text, &fmt, &rect, &brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL);
-            rt.EndDraw(None, None).ok()?;
-            let mut buf = vec![0u8; (side * side * 4) as usize];
-            bmp.CopyPixels(std::ptr::null(), side * 4, &mut buf).ok()?;
-            // Fully transparent means the font had no glyph.
-            buf.chunks_exact(4).any(|p| p[3] != 0).then_some(buf)
+        let mut surface = ImageSurface::create(Format::ARgb32, side as i32, side as i32).ok()?;
+        {
+            let cr = Context::new(&surface).ok()?;
+            let layout = pangocairo::functions::create_layout(&cr);
+            let mut desc = pango::FontDescription::new();
+            desc.set_family(FONT);
+            desc.set_absolute_size(side as f64 * 0.78 * pango::SCALE as f64);
+            layout.set_font_description(Some(&desc));
+            layout.set_text(emoji);
+            // Centre the ink, not the line box: emoji fonts sit high in their line.
+            let (ink, _) = layout.pixel_extents();
+            let x = (side as f64 - ink.width() as f64) / 2. - ink.x() as f64;
+            let y = (side as f64 - ink.height() as f64) / 2. - ink.y() as f64;
+            cr.move_to(x, y);
+            pangocairo::functions::show_layout(&cr, &layout);
         }
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().ok()?;
+        // cairo's ARGB32 is premultiplied BGRA in memory on little-endian machines.
+        let row = side as usize * 4;
+        let mut buf = Vec::with_capacity(row * side as usize);
+        for y in 0..side as usize {
+            buf.extend_from_slice(&data[y * stride..y * stride + row]);
+        }
+        // Fully transparent means no font had the glyph.
+        buf.chunks_exact(4).any(|p| p[3] != 0).then_some(buf)
     }
 }
 
-/// One-off render (makes its own factories).
+/// One-off render.
 pub fn render(emoji: &str, side: u32) -> Option<Vec<u8>> {
     Renderer::new()?.render(emoji, side)
 }
